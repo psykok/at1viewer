@@ -1,5 +1,7 @@
 # ap1-viewer — Audio Precision System One `.at1` file decoder
 
+![at1 viewer screenshot](screenshot.png)
+
 `at1view.py` decodes and displays `.at1` capture files written by APwin
 (Audio Precision System One / "Gen/Cycad"-era PC software). Reverse-engineered
 from the 17 captures in this directory (originals on `/Volumes` are never
