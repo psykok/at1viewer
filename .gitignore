@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+
+# local capture files
+*.at1
+*.csv

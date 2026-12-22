@@ -1,0 +1,1059 @@
+#!/usr/bin/env python3
+"""at1gui.py — Tkinter GUI for Audio Precision System One .at1 files.
+
+Multiple .at1 files can be open at once, one per tab:
+
+  - action bar (top)      Open…, Show all, Hide all, Reset zoom, Dark mode
+  - tab strip             one tab per file, titled by file name, ✕ closes
+  - plot, note strip and an AP-style trace table at the bottom
+    (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment);
+    click ✕ to show/hide a trace, click a row to select it
+  - drag on the plot      zoom to a frequency range
+  - double-click plot     reset zoom
+  - hover on the plot     crosshair with per-trace values
+  - Cmd+O open / Cmd+W close tab / Cmd+E export CSV
+
+Run:  python3 at1gui.py [FILE.at1 ...]
+Requires: olefile (see at1view.py)
+"""
+import math
+import os
+import sys
+
+# Apple's system python (3.9 / Tk 8.5) shows blank, undrawn windows on recent
+# macOS. If we were started with it (terminal `python3`, double-click, ...),
+# transparently re-exec under a modern interpreter before tkinter is touched.
+if sys.version_info < (3, 10):
+    for _cand in ("/opt/homebrew/bin/python3.14", "/opt/homebrew/bin/python3",
+                  "/usr/local/bin/python3.14", "/usr/local/bin/python3"):
+        if os.path.isfile(_cand):
+            os.execv(_cand, [_cand] + sys.argv)
+
+import tkinter as tk
+import tkinter.font
+from tkinter import filedialog, messagebox
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from at1view import At1File, cmd_csv
+
+PALETTE = [
+    "#e6194B", "#3cb44b", "#4363d8", "#f58231", "#911eb4",
+    "#42d4f4", "#f032e6", "#6c8b00", "#f0329d", "#469990",
+    "#9a6324", "#800000", "#000075", "#808000", "#505050",
+    "#1f77b4", "#d62728",
+]
+# brighter variants of the same hues for the dark (AP-style) theme
+PALETTE_DARK = [
+    "#ff6b6b", "#5ce65c", "#6b8bff", "#ffab5c", "#c86bff",
+    "#5cd6ff", "#ff6bdc", "#a3cc2e", "#ff6bba", "#5cbdb3",
+    "#c99a5c", "#d45c5c", "#7c7cff", "#cccc5c", "#9a9a9a",
+    "#5c9ce6", "#ff5252",
+]
+THEMES = {
+    "light": {
+        "win": "#f0f0f0", "plot_bg": "#ffffff", "legend_bg": "#f4f4f4",
+        "row_alt": "#e7e7e7",
+        "grid_major": "#c9c9c9", "grid_minor": "#ececec",
+        "axis": "#444444", "frame": "#888888",
+        "empty": "#999999", "hint": "#666666",
+        "hover": "#e2e2e2",
+        "legend_text": "#000000", "row_off": "#c8c8c8",
+        "row_off_text": "#999999",
+        "header_bg": "#e4e4e4", "header_fg": "#222222",
+        "cell_line": "#d4d4d4", "select_bg": "#316ac5", "select_fg": "#ffffff",
+        "cross": "#666666", "box_fill": "#ffffe5", "box_outline": "#999999",
+        "box_text": "#000000", "box_sub": "#333333", "band": "#3cb44b",
+    },
+    "dark": {
+        "win": "#2b2b2b", "plot_bg": "#000000", "legend_bg": "#1a1a1a",
+        "row_alt": "#242424",
+        "grid_major": "#5a5a5a", "grid_minor": "#262626",
+        "axis": "#c8c8c8", "frame": "#777777",
+        "empty": "#8a8a8a", "hint": "#9a9a9a",
+        "hover": "#3d3d3d",
+        "legend_text": "#eeeeee", "row_off": "#444444",
+        "row_off_text": "#777777",
+        "header_bg": "#3a3a3a", "header_fg": "#e8e8e8",
+        "cell_line": "#333333", "select_bg": "#2f6fb4", "select_fg": "#ffffff",
+        "cross": "#aaaaaa", "box_fill": "#262626", "box_outline": "#777777",
+        "box_text": "#ffffff", "box_sub": "#cccccc", "band": "#42d442",
+    },
+}
+PALETTES = {"light": PALETTE, "dark": PALETTE_DARK}
+# AP-style color names shown in the Color column (parallel to PALETTE)
+COLOR_NAMES = [
+    "Red", "Green", "Blue", "Orange", "Violet", "Cyan", "Magenta", "Olive",
+    "Pink", "Teal", "Brown", "Maroon", "Navy", "Olive", "Gray", "Sky",
+    "Crimson",
+]
+ML, MR, MT, MB = 62, 14, 12, 34   # plot margins: left/right/top/bottom
+ROW_H = 24        # target height of one trace-list row (px)
+MAX_ROWS = 7      # trace rows visible before the list scrolls vertically
+# trace-list table columns, like the AP original: (header, min width px).
+# The last column (Comment) absorbs extra width when the table is stretched.
+COLS = [
+    ("", 30),          # toggle cell (AP shows a blue checkbox header)
+    ("Sweep", 52),
+    ("Trace", 46),
+    ("Color", 96),
+    ("Line Style", 72),
+    ("Thick", 42),
+    ("Data", 170),
+    ("Axis", 44),
+    ("Comment", 170),
+]
+
+
+def db_ticks(lo, hi, major_step=5.0):
+    """Y ticks in dB, AP-style: 5 dB majors, adaptive when zoomed in."""
+    span = hi - lo
+    if span <= 0:
+        return [lo], major_step
+    # adapt step so we get a readable tick count (~4..22 majors)
+    step = major_step
+    while span / step > 22:
+        step *= 2.0
+    while span / step < 4:
+        step /= 2.0
+    out = []
+    t = math.ceil(lo / step) * step
+    while t <= hi + 1e-9:
+        out.append(round(t, 6))
+        t += step
+    return out, step
+
+
+def fmt_hz(f):
+    return f"{f:g}"
+
+
+def fmt_axis(f):
+    """Compact axis label: 10k, 250, 1.5k ..."""
+    if f >= 1000:
+        return f"{f / 1000:g}k"
+    return f"{f:g}"
+
+
+def fmt_freq(f):
+    """Readable frequency for the crosshair readout."""
+    if f >= 1000:
+        return f"{f / 1000:g} kHz"
+    return f"{f:g} Hz"
+
+
+def touchpad_dy(raw):
+    """Decode the vertical component of a Tk 9 <TouchpadScroll> delta.
+
+    Tk 9 on macOS (and Windows) delivers trackpad gestures as
+    <TouchpadScroll> instead of <MouseWheel>, and packs two signed
+    16-bit values into event.delta: low 16 bits = dy, high 16 = dx,
+    each sign-extended.  So 0xFFE2 means dy = -30."""
+    dy = raw & 0xFFFF
+    if dy >= 0x8000:
+        dy -= 0x10000
+    return dy
+
+
+class At1Tab(tk.Frame):
+    """One open .at1 file: trace list + plot pane and all of its state."""
+
+    def __init__(self, master, gui, at1):
+        super().__init__(master, bg=gui.t["win"])
+        self.gui = gui
+        self.at1 = at1
+        # one legend row per (cycle, data-column) pair — the AP table lists
+        # Sweep | Trace | Color | ... | Comment, one row per data series
+        self.rows = []                  # (cyc, trace_idx, label)
+        for cyc in range(at1.ncyc):
+            for ti in range(len(at1.traces)):
+                # base label = analyzer function (e.g. "Anlr.THD+N Ratio");
+                # _row_func gives the per-trace function (dual-trace files
+                # list Ampl + Level); the comment is appended separately —
+                # names[] prefers the comment and would print it twice.
+                lab = f"cy{cyc + 1:2d}  {self._row_func(cyc, ti)}"
+                if len(at1.traces) > 1:
+                    lab += f"  ch{ti + 1}"
+                if at1.comments[cyc]:
+                    lab += f"  {at1.comments[cyc]}"
+                self.rows.append((cyc, ti, lab))
+        self.visible = [True] * len(self.rows)
+        self.zoom = None            # (f_lo, f_hi) or None = full range
+        self._cross = []            # crosshair item ids
+        self._band = None           # rubber-band rectangle id
+        self._band_x0 = 0
+        self._geo = None
+        self.t = gui.t
+        self.pal = gui.pal
+
+        # trace list table at the very bottom, styled like the AP original:
+        # frozen column header + scrolling body with one row per data series
+        # (toggle | Sweep | Trace | Color | Line Style | Thick | Data |
+        # Axis | Comment). Height is capped at MAX_ROWS rows so the list can
+        # never squeeze the plot; longer lists scroll vertically (scrollbar
+        # + mouse wheel). Click the toggle cell to show/hide a trace, click
+        # anywhere else on the row to select it (AP-style blue highlight).
+        # Packed first (side=BOTTOM) so it ends up below the note strip.
+        self._legend_w = -1
+        self._selected = -1           # selected table row index (-1 = none)
+        self._rows_widgets = []       # per-row widget lists, for rebuilds
+        self.legend = tk.Frame(self, bg=self.t["legend_bg"],
+                               highlightthickness=1,
+                               highlightbackground=self.t["grid_major"],
+                               highlightcolor=self.t["grid_major"])
+        self.legend.pack(side=tk.BOTTOM, fill=tk.X)
+        self.legend_header = tk.Frame(self.legend, bg=self.t["header_bg"])
+        self.legend_header.pack(side=tk.TOP, fill=tk.X)
+        self.legend_body = tk.Frame(self.legend, bg=self.t["legend_bg"])
+        self.legend_body.pack(side=tk.TOP, fill=tk.X)
+        self.legend_scroll = tk.Scrollbar(self.legend_body, orient=tk.VERTICAL)
+        self.legend_canvas = tk.Canvas(
+            self.legend_body, bg=self.t["legend_bg"], highlightthickness=0,
+            yscrollcommand=self.legend_scroll.set)
+        self.legend_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.legend_scroll.configure(command=self._legend_scroll)
+        self.legend_list = tk.Frame(self.legend_canvas,
+                                    bg=self.t["legend_bg"])
+        self._list_item = self.legend_canvas.create_window(
+            0, 0, window=self.legend_list, anchor=tk.NW)
+        self.legend_canvas.bind("<Configure>", self._legend_configure)
+        self._bind_wheel(self.legend_canvas)
+
+        # GeepChassis strip below the plot: graph title + operator note,
+        # plus an EQ banner (EQMan) showing the active curve file
+        self.notebar = tk.Frame(self, bg=self.t["win"])
+        self.note_top = tk.Frame(self.notebar, bg=self.t["win"])
+        self.note_title = tk.Label(self.note_top, bg=self.t["win"],
+                                   fg=self.t["axis"], font=self.gui.font,
+                                   anchor=tk.W, justify=tk.LEFT)
+        self.eq_label = tk.Label(self.note_top, bg=self.t["win"],
+                                 fg=self.t["band"], font=self.gui.font,
+                                 anchor=tk.W, justify=tk.LEFT)
+        self.note_text = tk.Label(self.notebar, bg=self.t["win"],
+                                  fg=self.t["legend_text"], font=self.gui.small,
+                                  anchor=tk.W, justify=tk.LEFT)
+        self.note_text.bind(
+            "<Configure>",
+            lambda e: self.note_text.configure(
+                wraplength=max(e.width - 16, 200)))
+        if self.at1.title or self.at1.notes or self.at1.eq_path:
+            self.note_top.pack(fill=tk.X, padx=8, pady=(3, 0))
+            self.note_text.pack(fill=tk.X, padx=8, pady=(0, 4))
+            self.notebar.pack(side=tk.BOTTOM, fill=tk.X)
+        self.update_notebar()
+
+        self.plot = tk.Canvas(self, bg=self.t["plot_bg"],
+                              highlightthickness=0)
+        self.plot.pack(fill=tk.BOTH, expand=True)
+
+        p = self.plot
+        p.bind("<Configure>", lambda e: self.draw())
+        p.bind("<Motion>", self.on_motion)
+        p.bind("<Leave>", lambda e: self.clear_cross())
+        p.bind("<ButtonPress-1>", self.band_start)
+        p.bind("<B1-Motion>", self.band_move)
+        p.bind("<ButtonRelease-1>", self.band_end)
+        p.bind("<Double-Button-1>", lambda e: self.reset_zoom())
+        self.build_legend()
+
+    # ----------------------------------------------------------- helpers
+    @property
+    def name(self):
+        return os.path.basename(self.at1.path)
+
+    def info_text(self):
+        a = self.at1
+        ntr = len(a.traces)
+        return (f"{self.name}   —   {a.ncyc} cycles × {ntr} traces × "
+                f"{a.npt} points, "
+                f"{a.sweep['stop_hz']:g} Hz … {a.sweep['start_hz']:g} Hz, "
+                f"step ×{a.sweep['step_ratio']:.4f}")
+
+    def _row_func(self, cyc, ti):
+        """Analyzer function for one row: per-trace when the file has one
+        (dual-trace files list 'Anlr.Ampl (2-Ch.)' + 'Anlr.Level A'), else
+        the per-cycle function."""
+        tf = self.at1.trace_funcs[cyc]
+        return tf[ti] if ti < len(tf) else self.at1.funcs[cyc]
+
+    def set_all(self, on):
+        self.visible = [on] * len(self.rows)
+        self.build_legend()
+        self.draw()
+
+    def apply_theme(self):
+        self.t = self.gui.t
+        self.pal = self.gui.pal
+        self.configure(bg=self.t["win"])
+        self.legend.configure(bg=self.t["legend_bg"],
+                              highlightbackground=self.t["grid_major"],
+                              highlightcolor=self.t["grid_major"])
+        self.legend_header.configure(bg=self.t["header_bg"])
+        self.legend_body.configure(bg=self.t["legend_bg"])
+        self.legend_canvas.configure(bg=self.t["legend_bg"])
+        self.legend_list.configure(bg=self.t["legend_bg"])
+        self.legend_scroll.configure(bg=self.t["legend_bg"],
+                                     troughcolor=self.t["header_bg"])
+        self.plot.configure(bg=self.t["plot_bg"])
+        self.update_notebar()
+        self.build_legend()
+        self.draw()
+
+    def update_notebar(self):
+        """Show the GeepChassis title/note strip + EQ banner."""
+        t = self.t
+        self.notebar.configure(bg=t["win"])
+        self.note_top.configure(bg=t["win"])
+        self.note_title.configure(bg=t["win"], fg=t["axis"],
+                                  text=self.at1.title or "")
+        if self.at1.eq_path:
+            # os.path.basename won't split Windows separators on macOS
+            eq_name = self.at1.eq_path.replace("\\", "/").rsplit("/", 1)[-1]
+            self.eq_label.configure(bg=t["win"], fg=t["band"],
+                                    text="EQ: " + eq_name)
+        else:
+            self.eq_label.configure(bg=t["win"], fg=t["hint"],
+                                    text="EQ: flat")
+        self.note_text.configure(bg=t["win"], fg=t["legend_text"],
+                                 text="\n".join(self.at1.notes))
+        if self.at1.title:
+            self.note_title.pack(side=tk.LEFT)
+        else:
+            self.note_title.pack_forget()
+        self.eq_label.pack(side=tk.LEFT, padx=(16, 0))
+
+    def export_csv(self):
+        p = filedialog.asksaveasfilename(
+            defaultextension=".csv", title="Export CSV",
+            initialfile=os.path.splitext(self.name)[0] + ".csv")
+        if p:
+            cmd_csv(self.at1, p)
+            self.gui.status.config(text=f"wrote {p}")
+
+    # ------------------------------------------------------- trace list
+    def _bind_wheel(self, w):
+        """Vertical wheel bindings that work on macOS/Windows (<MouseWheel>),
+        X11 (<Button-4/5>) and Tk 9 trackpad gestures (<TouchpadScroll>)."""
+        w.bind("<MouseWheel>", self._legend_wheel, add="+")
+        w.bind("<Button-4>", self._legend_wheel, add="+")
+        w.bind("<Button-5>", self._legend_wheel, add="+")
+        w.bind("<TouchpadScroll>", self._legend_touchpad, add="+")
+
+    def _legend_wheel(self, event):
+        """Scroll the trace list ~25% of the visible span per wheel notch."""
+        if getattr(event, "num", 0) == 4 or event.delta > 0:
+            step = -1
+        elif getattr(event, "num", 0) == 5 or event.delta < 0:
+            step = 1
+        else:
+            return
+        first, last = self.legend_canvas.yview()
+        span = last - first
+        if span >= 1.0 - 1e-6:
+            return                       # everything fits; nothing to scroll
+        frac = max(0.0, min(first + step * span * 0.25, 1.0 - span))
+        self.legend_canvas.yview_moveto(frac)
+
+    def _legend_touchpad(self, event):
+        """Tk 9 trackpad gesture: scroll proportionally to the pixel delta.
+
+        dy < 0 (fingers toward the user, "natural" direction) scrolls the
+        list down, matching the CustomTkinter #2858 workaround.  The "break"
+        stop keeps the app-wide bind_all fallback from scrolling twice."""
+        dy = touchpad_dy(event.delta)
+        first, last = self.legend_canvas.yview()
+        span = last - first
+        if span >= 1.0 - 1e-6:
+            return "break"               # everything fits; nothing to scroll
+        list_h = max(self.legend_list.winfo_height(), 1)
+        frac = max(0.0, min(first - dy / list_h, 1.0 - span))
+        self.legend_canvas.yview_moveto(frac)
+        return "break"
+
+    def _legend_scroll(self, *args):
+        self.legend_canvas.yview(*args)
+
+    def _legend_configure(self, ev):
+        """Rebuild rows when the width changes (labels re-truncate);
+        anything else just needs a scroll-layout refresh."""
+        if ev.width != self._legend_w:
+            self._legend_w = ev.width
+            self.build_legend()
+        else:
+            self._legend_layout()
+
+    def _grid_cols(self, frame):
+        """Apply the AP table column layout (COLS min widths, last column
+        stretches) to a header or body frame."""
+        for j, (_, w) in enumerate(COLS):
+            frame.columnconfigure(j, minsize=w)
+        frame.columnconfigure(len(COLS) - 1, weight=1)
+
+    def _build_header(self):
+        """Frozen column header, AP style: solid cells with the toggle
+        column highlighted in select blue."""
+        t, gui = self.t, self.gui
+        for w in getattr(self, "_hdr_widgets", []):
+            w.destroy()
+        self._hdr_widgets = []
+        self._grid_cols(self.legend_header)
+        for j, (name, _) in enumerate(COLS):
+            if j == 0:
+                bg, fg = t["select_bg"], t["select_fg"]
+            else:
+                bg, fg = t["header_bg"], t["header_fg"]
+            cell = tk.Label(self.legend_header, bg=bg, fg=fg, font=gui.small,
+                            anchor=tk.CENTER, bd=0,
+                            highlightthickness=1,
+                            highlightbackground=t["cell_line"],
+                            highlightcolor=t["cell_line"], text=name,
+                            padx=4, pady=3)
+            cell.grid(row=0, column=j, sticky="nsew")
+            self._hdr_widgets.append(cell)
+
+    def build_legend(self):
+        """Rebuild the AP-style trace table: frozen header + one row per
+        data series (toggle | Sweep | Trace | Color | Line Style | Thick |
+        Data | Axis | Comment). The body is height-capped (MAX_ROWS rows)
+        and scrolls when longer, so the plot always keeps its space."""
+        t, gui = self.t, self.gui
+        for widgets in self._rows_widgets:
+            for w in widgets:
+                w.destroy()
+        self._rows_widgets = []
+        # grid_rowconfigure entries survive widget destruction: clear the
+        # minsize of rows from a previous (possibly longer) build, or the
+        # list keeps its old height and the scrollbar never hides.
+        for r in range(1, getattr(self, "_n_grid_rows", 0) + 1):
+            self.legend_list.grid_rowconfigure(r, minsize=0)
+        self._n_grid_rows = len(self.rows) + 2      # rows 0 .. hint row
+        self._build_header()
+        self._grid_cols(self.legend_list)
+        ntr = len(self.at1.traces)
+        for i, (cyc, ti, label) in enumerate(self.rows):
+            on = self.visible[i]
+            sel = (i == self._selected)
+            # zebra striping: alternate rows get a slightly different bg so
+            # long tables are easier to follow; selection overrides it
+            base = t["row_alt"] if i % 2 else t["legend_bg"]
+            if sel:
+                bg, fg = t["select_bg"], t["select_fg"]
+            elif on:
+                bg, fg = base, t["legend_text"]
+            else:
+                bg, fg = base, t["row_off_text"]
+            color = self.pal[i % len(self.pal)] if on else t["row_off"]
+            cells = []
+            for j, (name, _) in enumerate(COLS):
+                if j == 3:                       # Color: swatch + name
+                    cell = tk.Frame(self.legend_list, bg=bg, bd=0,
+                                    highlightthickness=1,
+                                    highlightbackground=t["cell_line"],
+                                    highlightcolor=t["cell_line"])
+                    sw = tk.Canvas(cell, width=22, height=10, bg=bg,
+                                   highlightthickness=0)
+                    sw.create_line(2, 5, 20, 5, fill=color, width=3)
+                    sw.pack(side=tk.LEFT, padx=(8, 4))
+                    nm = tk.Label(cell, bg=bg, fg=fg, font=gui.small,
+                                  anchor=tk.W,
+                                  text=COLOR_NAMES[i % len(COLOR_NAMES)])
+                    nm.pack(side=tk.LEFT)
+                    widgets = (cell, sw, nm)
+                else:
+                    txt = {
+                        0: "✕" if on else "",
+                        1: f"cy{cyc + 1}",
+                        2: f"ch{ti + 1}" if ntr > 1 else "",
+                        4: "Solid",
+                        5: "2",
+                        6: self._fit(self._row_func(cyc, ti), 160),
+                        7: "Left",
+                        8: self._fit(self.at1.comments[cyc], 160),
+                    }[j]
+                    cell = tk.Label(self.legend_list, bg=bg, fg=fg,
+                                    font=gui.small,
+                                    anchor=tk.W if j in (6, 8) else tk.CENTER,
+                                    bd=0, highlightthickness=1,
+                                    highlightbackground=t["cell_line"],
+                                    highlightcolor=t["cell_line"], text=txt,
+                                    padx=4)
+                    widgets = (cell,)
+                cell.grid(row=i + 1, column=j, sticky="nsew")
+                # toggle cell hides/shows; the rest of the row selects it
+                handler = self.row_toggle if j == 0 else self.row_select
+                for w in widgets:
+                    w.bind("<Button-1>", lambda e, k=i, h=handler: h(k))
+                    self._bind_wheel(w)
+                cells.extend(widgets)
+            self.legend_list.rowconfigure(i + 1, minsize=ROW_H)
+            self._rows_widgets.append(cells)
+        hint = tk.Label(self.legend_list, bg=t["legend_bg"], anchor=tk.W,
+                        font=gui.small, fg=t["hint"], padx=6, pady=2,
+                        text="click ✕ to show / hide   —   "
+                             "click a row to select")
+        hint.grid(row=len(self.rows) + 1, column=0, columnspan=len(COLS),
+                  sticky="w")
+        self._bind_wheel(hint)
+        self._rows_widgets.append((hint,))
+        self._legend_layout()
+
+    def _legend_layout(self):
+        """Size the list canvas (capped), stretch the table to full width,
+        auto-hide the scrollbar when all rows fit, and keep the scroll
+        position valid after rebuilds."""
+        self.legend_list.update_idletasks()
+        lh = self.legend_list.winfo_height()
+        cap = (MAX_ROWS + 1) * ROW_H + 4        # ~7 rows + hint row
+        h = min(lh + 4, cap)
+        if self.legend_canvas.winfo_height() != h:
+            self.legend_canvas.configure(height=h)
+        cw = self.legend_canvas.winfo_width()
+        if cw <= 1:
+            cw = 900                            # not mapped yet
+        # Never configure() the inner list's own width option: mutating it
+        # makes winfo_height() read 1 until the geometry pass completes,
+        # which freezes the scrollregion height at 1 and hides the
+        # scrollbar. Stretch via the canvas window item instead; the grid
+        # weight on the Comment column absorbs the extra width.
+        self.legend_canvas.itemconfigure(self._list_item, width=cw)
+        self.legend_canvas.configure(scrollregion=(0, 0, cw, lh))
+        if lh <= h:
+            if self.legend_scroll.winfo_manager():
+                self.legend_scroll.pack_forget()
+            self.legend_canvas.yview_moveto(0)
+        else:
+            if not self.legend_scroll.winfo_manager():
+                self.legend_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+            first, last = self.legend_canvas.yview()
+            if last > 1.0 + 1e-9:
+                self.legend_canvas.yview_moveto(max(0.0, 1.0 - (last - first)))
+
+    def _fit(self, text, width):
+        font = self.gui.font
+        if font.measure(text) <= width:
+            return text
+        while text and font.measure(text + "…") > width:
+            text = text[:-1]
+        return text + "…"
+
+    def row_toggle(self, i):
+        self.visible[i] = not self.visible[i]
+        self.build_legend()
+        self.draw()
+
+    def row_select(self, i):
+        """AP-style selection: click a row to highlight it, click the
+        selected row again to clear the selection."""
+        self._selected = -1 if self._selected == i else i
+        self.build_legend()
+    # ------------------------------------------------------- plot geometry
+    def xticks(self, flo, fhi):
+        """Frequency ticks: decades when wide, 1-2-5 style when zoomed in."""
+        wide = math.log10(fhi / flo) >= 1.5
+        ticks = []
+        for d in range(math.floor(math.log10(flo)),
+                        math.ceil(math.log10(fhi)) + 1):
+            for m in ((1,) if wide else range(1, 10)):
+                f = m * 10 ** d
+                if flo <= f <= fhi:
+                    ticks.append((f, m == 1))
+        return ticks
+
+    def _range(self):
+        sw = self.at1.sweep
+        lo, hi = sorted((sw["stop_hz"], sw["start_hz"]))
+        if not (lo > 0 and hi > 0):
+            # fall back to the decoded frequency axis
+            fs = [f for f, _ in self.at1.trace(0).cycles[0] if f > 0]
+            if fs:
+                lo, hi = min(fs), max(fs)
+        return self.zoom or (lo, hi)
+
+    # ------------------------------------------------------------- drawing
+    def draw(self):
+        c = self.plot
+        c.delete("all")
+        self._cross = []
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 80 or h < 80:
+            self._geo = None
+            return
+        at1 = self.at1
+        t = self.t
+        flo, fhi = self._range()
+        px0, px1, py0, py1 = ML, w - MR, MT, h - MB
+        lf = math.log10(flo)
+        lh = math.log10(fhi) - lf
+
+        # y range from every point of the visible rows
+        lo = hi = None
+        for i, (cyc, ti, _) in enumerate(self.rows):
+            if self.visible[i]:
+                for _, v in self.at1.trace(ti).cycles[cyc]:
+                    lo = v if lo is None or v < lo else lo
+                    hi = v if hi is None or v > hi else hi
+        if lo is None:
+            self._geo = None
+            c.create_text((px0 + px1) // 2, (py0 + py1) // 2, fill=t["empty"],
+                          font=self.gui.font,
+                          text="no traces visible — click rows in the list")
+            return
+        pad = max((hi - lo) * 0.08, 0.5)
+        ymin, ymax = lo - pad, hi + pad
+        # full geometry only once we know there is something to draw;
+        # handlers (crosshair, band zoom) bail out when _geo is None
+        self._geo = (px0, px1, py0, py1, flo, fhi, ymin, ymax)
+
+        def x(f):
+            return px0 + (math.log10(f) - lf) / lh * (px1 - px0)
+
+        def y(v):
+            return py1 - (v - ymin) / (ymax - ymin) * (py1 - py0)
+
+        # grid: minor x lines (2..9 × decades in wide view), minor y lines
+        wide = math.log10(fhi / flo) >= 1.5
+        if wide:
+            for d in range(math.floor(lf), math.ceil(math.log10(fhi)) + 1):
+                for m in range(2, 10):
+                    f = m * 10 ** d
+                    if flo <= f <= fhi:
+                        gx = x(f)
+                        c.create_line(gx, py0, gx, py1, fill=t["grid_minor"])
+        yticks, ystep = db_ticks(ymin, ymax)
+        half = ystep / 2
+        v = math.ceil(ymin / half) * half
+        major = set(yticks)
+        while v <= ymax + 1e-9:
+            if not any(abs(v - mv) < half * 0.01 for mv in major):
+                c.create_line(px0, y(v), px1, y(v), fill=t["grid_minor"])
+            v += half
+
+        # major grid + axis labels
+        for f, major_x in self.xticks(flo, fhi):
+            gx = x(f)
+            c.create_line(gx, py0, gx, py1,
+                          fill=t["grid_major"] if major_x else t["grid_minor"])
+            if major_x:
+                c.create_text(gx, py1 + 12, text=fmt_axis(f),
+                              font=self.gui.small, fill=t["axis"])
+        for v in yticks:
+            gy = y(v)
+            c.create_line(px0, gy, px1, gy, fill=t["grid_major"])
+            lbl = f"{v:g}" if ystep >= 1 else f"{v:.1f}"
+            c.create_text(px0 - 6, gy, anchor=tk.E, text=lbl,
+                          font=self.gui.small, fill=t["axis"])
+        c.create_rectangle(px0, py0, px1, py1, outline=t["frame"])
+
+        # traces (segments clipped to the plot area so zoom looks clean)
+        def clip_seg(p, q):
+            (xa, ya), (xb, yb) = p, q
+            dx = xb - xa
+            if abs(dx) < 1e-12:
+                return None if not px0 <= xa <= px1 else (p, q)
+            ta, tb = (px0 - xa) / dx, (px1 - xa) / dx
+            if ta > tb:
+                ta, tb = tb, ta
+            if tb < 0 or ta > 1:
+                return None
+            ta, tb = max(ta, 0.0), min(tb, 1.0)
+            return ((xa + ta * dx, ya + ta * (yb - ya)),
+                    (xa + tb * dx, ya + tb * (yb - ya)))
+
+        for i, (cyc, ti, _) in enumerate(self.rows):
+            if not self.visible[i]:
+                continue
+            pts = [(x(f), y(v)) for f, v in self.at1.trace(ti).cycles[cyc]
+                   if f > 0 and math.isfinite(v)]
+            flat = []
+            for p, q in zip(pts, pts[1:]):
+                seg = clip_seg(p, q)
+                if seg:
+                    flat += list(seg[0]) + list(seg[1])
+            if len(flat) >= 4:
+                c.create_line(*flat, fill=self.pal[i % len(self.pal)],
+                              width=2, joinstyle=tk.ROUND)
+
+        self._x, self._y, self._px = x, y, (px0, px1, py0, py1)
+
+    # ---------------------------------------------------------- crosshair
+    def clear_cross(self):
+        for it in self._cross:
+            self.plot.delete(it)
+        self._cross = []
+
+    def on_motion(self, ev):
+        geo = getattr(self, "_geo", None)
+        if not geo:
+            return
+        px0, px1, py0, py1, flo, fhi, ymin, ymax = geo
+        if not (px0 <= ev.x <= px1 and py0 <= ev.y <= py1):
+            self.clear_cross()
+            return
+        at1, t = self.at1, self.t
+        lf, lh = math.log10(flo), math.log10(fhi) - math.log10(flo)
+        ftar = 10 ** (lf + (ev.x - px0) / (px1 - px0) * lh)
+        # snap to the nearest point of the shared sweep grid (cycle 0 axis);
+        # all cycles share the same frequency range, and every row is
+        # indexed by position within its cycle
+        grid = [f for f, _ in at1.trace(0).cycles[0] if f > 0]
+        if not grid:
+            return
+        bi = min(range(len(grid)),
+                 key=lambda j: abs(math.log10(grid[j]) - math.log10(ftar)))
+        gx = self._x(grid[bi])
+        c = self.plot
+        self.clear_cross()
+        self._cross.append(c.create_line(gx, py0, gx, py1,
+                                         fill=t["cross"], dash=(2, 3)))
+        rows = []
+        for i, (cyc, ti, label) in enumerate(self.rows):
+            if not self.visible[i]:
+                continue
+            pts = at1.trace(ti).cycles[cyc]
+            if bi >= len(pts):
+                continue
+            v = pts[bi][1]
+            gy = self._y(v)
+            rows.append((v, i, label, gy))
+            self._cross.append(c.create_oval(
+                gx - 3, gy - 3, gx + 3, gy + 3,
+                fill=self.pal[i % len(self.pal)], outline=""))
+        rows.sort(key=lambda r: -r[0])          # worst (highest dB) first
+        lines = [fmt_freq(grid[bi])] + [
+            f"{v:7.1f} dB   {self._fit(label, 180)}"
+            for v, _, label, _ in rows]
+        small = self.gui.small
+        bw = max(small.measure(s) for s in lines) + 18
+        bh = len(lines) * 15 + 10
+        bx = gx + 12
+        if bx + bw > px1:
+            bx = gx - 12 - bw
+        by = min(max(ev.y - bh // 2, py0 + 2), py1 - bh - 2)
+        self._cross.append(c.create_rectangle(
+            bx, by, bx + bw, by + bh, fill=t["box_fill"],
+            outline=t["box_outline"]))
+        for k, s in enumerate(lines):
+            self._cross.append(c.create_text(
+                bx + 8, by + 12 + k * 15, anchor=tk.W, font=small,
+                fill=t["box_text"] if k == 0 else t["box_sub"],
+                text=s))
+
+    # ------------------------------------------------------- rubber-band zoom
+    def band_start(self, ev):
+        self._band_x0 = ev.x
+        self._band = None
+
+    def band_move(self, ev):
+        geo = getattr(self, "_geo", None)
+        if self._band is not None:
+            self.plot.delete(self._band)
+            self._band = None
+        if geo and abs(ev.x - self._band_x0) > 3:
+            self._band = self.plot.create_rectangle(
+                self._band_x0, geo[2], ev.x, geo[3],
+                outline=self.t["band"], dash=(4, 3), width=2)
+
+    def band_end(self, ev):
+        if self._band is not None:
+            self.plot.delete(self._band)
+            self._band = None
+        if self._band_x0 is None:
+            return                              # already handled this release
+        x0, x1 = self._band_x0, ev.x
+        self._band_x0 = None
+        geo = getattr(self, "_geo", None)
+        if not geo or abs(x1 - x0) < 8:
+            return                              # tiny drag = click, ignore
+        px0, px1 = geo[0], geo[1]
+        flo, fhi = geo[4], geo[5]
+        lf, lh = math.log10(flo), math.log10(fhi) - math.log10(flo)
+        fa = 10 ** (lf + (min(x0, x1) - px0) / (px1 - px0) * lh)
+        fb = 10 ** (lf + (max(x0, x1) - px0) / (px1 - px0) * lh)
+        self.zoom = (max(fa, flo), min(fb, fhi))
+        self.clear_cross()
+        self.draw()
+
+    def reset_zoom(self):
+        if self.zoom:
+            self.zoom = None
+            self.clear_cross()
+            self.draw()
+
+
+class At1Gui:
+    """Window chrome: menu, action bar, tab strip, status bar, tab manager."""
+
+    def __init__(self, root):
+        self.root = root
+        self.tabs = []              # list of At1Tab, in open order
+        self.current = None         # selected At1Tab or None
+        self.dark_var = tk.BooleanVar(value=False)
+        self.t = THEMES["light"]
+        self.pal = PALETTE
+        self.font = tk.font.Font(family="Helvetica", size=11)
+        self.small = tk.font.Font(family="Helvetica", size=9)
+
+        root.title("at1 viewer")
+        root.geometry("1180x680")
+        root.configure(bg=self.t["win"])
+        self._build_menu()
+        # Tk 9 trackpad gestures that land on widgets without their own
+        # binding (e.g. the frozen column header) still scroll the table
+        root.bind_all("<TouchpadScroll>", self._touchpad_fallback, add="+")
+
+        # ------------------------------------------------------ action bar
+        self.abar = tk.Frame(root, bg=self.t["win"])
+        self.abar.pack(fill=tk.X, side=tk.TOP)
+        self.open_btn = self._chrome_label(self.abar, "Open…",
+                                           self.ask_open, padx=(8, 2))
+        self.show_btn = self._chrome_label(self.abar, "Show all",
+                                           lambda: self.set_all(True))
+        self.hide_btn = self._chrome_label(self.abar, "Hide all",
+                                           lambda: self.set_all(False))
+        self.reset_btn = self._chrome_label(self.abar, "Reset zoom",
+                                            self.reset_zoom)
+        self.theme_btn = self._chrome_label(
+            self.abar, "Dark mode", self._toggle_dark,
+            side=tk.RIGHT, padx=(2, 10))
+
+        # ------------------------------------------------------- tab strip
+        self.tabstrip = tk.Frame(root, bg=self.t["win"])
+        self.tabstrip.pack(fill=tk.X, side=tk.TOP)
+
+        # --------------------------------------------------- content stack
+        self.content = tk.Frame(root, bg=self.t["win"])
+        self.content.pack(fill=tk.BOTH, expand=True)
+        self.empty = tk.Label(self.content, bg=self.t["win"],
+                              fg=self.t["empty"], font=self.font,
+                              text="File → Open…   (Cmd+O)")
+
+        # ------------------------------------------------------ status bar
+        sbar = tk.Frame(root, bd=1, relief=tk.SUNKEN, bg=self.t["win"])
+        sbar.pack(fill=tk.X, side=tk.BOTTOM)
+        self.status = tk.Label(sbar, anchor=tk.W, padx=6, pady=2,
+                               font=self.small, bg=self.t["win"],
+                               fg=self.t["axis"])
+        self.status.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.root.after_idle(self._initial_open)
+
+    def _chrome_label(self, parent, text, command, fg=None, bg=None,
+                      side=tk.LEFT, padx=(2, 2), pady=3, font=None):
+        """Flat label styled as a toolbar button.
+
+        macOS draws tk.Button/tk.Checkbutton natively (Aqua) and ignores
+        bg/fg, which breaks the dark theme; tk.Label honors both on every
+        platform, so all in-window chrome is label-based.
+        """
+        bg = self.t["win"] if bg is None else bg
+        fg = self.t["axis"] if fg is None else fg
+        lbl = tk.Label(parent, text=text, font=font or self.small,
+                       bg=bg, fg=fg, padx=9, pady=4, cursor="hand2",
+                       highlightthickness=0)
+        lbl.pack(side=side, padx=padx, pady=pady)
+        lbl._base_bg = bg
+        lbl._command = command
+        lbl.bind("<Button-1>", lambda e, l=lbl: l._command())
+        lbl.bind("<Enter>",
+                 lambda e, l=lbl: l.configure(bg=self.t["hover"]))
+        lbl.bind("<Leave>",
+                 lambda e, l=lbl: l.configure(bg=l._base_bg))
+        return lbl
+
+    def _toggle_dark(self):
+        self.dark_var.set(not self.dark_var.get())
+        self.apply_theme()
+
+    def _touchpad_fallback(self, event):
+        """Route unconsumed <TouchpadScroll> gestures (Tk 9 trackpad) to
+        the table of the tab under the pointer.  Widgets with their own
+        binding consume the event with "break", so this only sees events
+        over chrome like the frozen column header."""
+        w = self.root.winfo_containing(event.x_root, event.y_root)
+        while w is not None:
+            for tab in self.tabs:
+                if w is tab.legend:
+                    tab._legend_touchpad(event)
+                    return "break"
+            w = w.master
+
+    def _initial_open(self):
+        for p in sys.argv[1:]:
+            self.open_file(p)
+        if not self.tabs:
+            # no files given: start empty, don't pop the open dialog
+            self.empty.pack(fill=tk.BOTH, expand=True)
+            self.status.config(text="no file open")
+
+    # ------------------------------------------------------------- menu
+    def _build_menu(self):
+        m = tk.Menu(self.root)
+        fm = tk.Menu(m, tearoff=0)
+        fm.add_command(label="Open…", accelerator="Cmd+O",
+                       command=self.ask_open)
+        fm.add_command(label="Close tab", accelerator="Cmd+W",
+                       command=self.close_current)
+        fm.add_command(label="Export CSV…", accelerator="Cmd+E",
+                       command=self.export_csv)
+        fm.add_separator()
+        fm.add_command(label="Quit", accelerator="Cmd+Q",
+                       command=self.root.destroy)
+        m.add_cascade(label="File", menu=fm)
+
+        vm = tk.Menu(m, tearoff=0)
+        vm.add_command(label="Show all", command=lambda: self.set_all(True))
+        vm.add_command(label="Hide all", command=lambda: self.set_all(False))
+        vm.add_command(label="Reset zoom", command=self.reset_zoom)
+        vm.add_separator()
+        vm.add_checkbutton(label="Dark mode", variable=self.dark_var,
+                           command=self.apply_theme)
+        m.add_cascade(label="View", menu=vm)
+
+        hm = tk.Menu(m, tearoff=0)
+        hm.add_command(label="About / format", command=self.about)
+        m.add_cascade(label="Help", menu=hm)
+        self.root.config(menu=m)
+        self.root.bind("<Command-o>", lambda e: self.ask_open())
+        self.root.bind("<Command-w>", lambda e: self.close_current())
+        self.root.bind("<Command-e>", lambda e: self.export_csv())
+
+    def about(self):
+        messagebox.showinfo(
+            "at1 viewer",
+            "Audio Precision System One .at1 viewer.\n\n"
+            "Data: OLE streams DataMan/.../Column0 (frequency) and\n"
+            "Column1..N (analyzer traces); 25-byte records, float64 fields.\n"
+            "Cycle names/comments from GraphInfo; notes and graph title\n"
+            "from GeepChassis.\n\n"
+            "Several files can be open, one per tab (✕ closes).\n"
+            "Legend click toggles a trace, drag zooms, double-click\n"
+            "resets. See README.md for the full decoded format.")
+
+    # ---------------------------------------------------------- file ops
+    def ask_open(self):
+        paths = filedialog.askopenfilenames(
+            title="Open .at1 file(s)",
+            filetypes=[("AP1 capture", "*.at1"), ("All files", "*")])
+        for p in paths:
+            self.open_file(p)
+
+    def open_file(self, path):
+        # already open? just select its tab
+        for tab in self.tabs:
+            if os.path.realpath(tab.at1.path) == os.path.realpath(path):
+                self.select_tab(tab)
+                return
+        try:
+            at1 = At1File(path)
+        except Exception as exc:
+            messagebox.showerror("Open failed", f"{path}\n\n{exc}")
+            return
+        tab = At1Tab(self.content, self, at1)
+        # widget first: _unique_label reads tab_btn off every open tab
+        self._add_tab_widget(tab)
+        self.tabs.append(tab)
+        self.select_tab(tab)
+
+    def close_tab(self, tab):
+        idx = self.tabs.index(tab)
+        tab.widget.destroy()
+        tab.destroy()          # remove the tab frame from content too
+        self.tabs.remove(tab)
+        if self.tabs:
+            self.select_tab(self.tabs[min(idx, len(self.tabs) - 1)])
+        else:
+            self.current = None
+            self.empty.pack(fill=tk.BOTH, expand=True)
+            self.root.title("at1 viewer")
+            self.status.config(text="no file open")
+
+    def close_current(self):
+        if self.current is not None:
+            self.close_tab(self.current)
+
+    def select_tab(self, tab):
+        self.empty.pack_forget()
+        for other in self.tabs:
+            other.pack_forget()
+        tab.pack(fill=tk.BOTH, expand=True)
+        self.current = tab
+        self._restyle_tabs()
+        self.status.config(text=tab.info_text())
+        tab.after_idle(tab.draw)
+
+    # -------------------------------------------------------- tab widgets
+    def _unique_label(self, name):
+        taken = {t.tab_btn.cget("text") for t in self.tabs}
+        if name not in taken:
+            return name
+        n = 2
+        while f"{name} ({n})" in taken:
+            n += 1
+        return f"{name} ({n})"
+
+    def _add_tab_widget(self, tab):
+        cont = tk.Frame(self.tabstrip, bg=self.t["win"])
+        tab.widget = cont
+        tab.tab_btn = self._chrome_label(
+            cont, self._unique_label(tab.name),
+            lambda t=tab: self.select_tab(t))
+        tab.close_btn = self._chrome_label(
+            cont, "✕", lambda t=tab: self.close_tab(t),
+            fg=self.t["row_off_text"], padx=(1, 7))
+        cont.pack(side=tk.LEFT, padx=(4, 0), pady=(3, 0))
+
+    def _restyle_tabs(self):
+        for tab in self.tabs:
+            sel = tab is self.current
+            base = self.t["legend_bg"] if sel else self.t["win"]
+            for b in (tab.tab_btn, tab.close_btn):
+                b._base_bg = base
+                b.configure(bg=base)
+            tab.tab_btn.configure(fg=self.t["legend_text"] if sel
+                                  else self.t["axis"])
+            tab.close_btn.configure(fg=self.t["row_off_text"])
+            tab.widget.configure(bg=self.t["win"])
+
+    # ------------------------------------------------------------- theme
+    def apply_theme(self):
+        name = "dark" if self.dark_var.get() else "light"
+        self.t = THEMES[name]
+        self.pal = PALETTES[name]
+        t = self.t
+        self.root.configure(bg=t["win"])
+        self.abar.configure(bg=t["win"])
+        self.tabstrip.configure(bg=t["win"])
+        self.content.configure(bg=t["win"])
+        self.empty.configure(bg=t["win"], fg=t["empty"])
+        self.status.configure(bg=t["win"], fg=t["axis"])
+        for b in (self.open_btn, self.show_btn, self.hide_btn,
+                  self.reset_btn, self.theme_btn):
+            b._base_bg = t["win"]
+            b.configure(bg=t["win"], fg=t["axis"])
+        self.theme_btn.configure(
+            text="✓ Dark mode" if self.dark_var.get() else "Dark mode")
+        self._restyle_tabs()
+        for tab in self.tabs:
+            tab.apply_theme()
+
+    # --------------------------------------------------- actions on active tab
+    def set_all(self, on):
+        if self.current is not None:
+            self.current.set_all(on)
+
+    def reset_zoom(self):
+        if self.current is not None:
+            self.current.reset_zoom()
+
+    def export_csv(self):
+        if self.current is not None:
+            self.current.export_csv()
+
+
+def main():
+    root = tk.Tk()
+    At1Gui(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
