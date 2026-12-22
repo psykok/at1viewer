@@ -9,7 +9,10 @@ Multiple .at1 files can be open at once, one per tab:
     (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment);
     click ✕ to show/hide a trace, click a row to select it
   - drag on the plot      zoom to a frequency range
+  - wheel / trackpad over plot: zoom around the cursor frequency
   - double-click plot     reset zoom
+  - drag the sash above the table: resize table vs. plot; double-click
+    the sash to restore the automatic height
   - hover on the plot     crosshair with per-trace values
   - Cmd+O open / Cmd+W close tab / Cmd+E export CSV
 
@@ -89,6 +92,8 @@ COLOR_NAMES = [
 ML, MR, MT, MB = 62, 14, 12, 34   # plot margins: left/right/top/bottom
 ROW_H = 24        # target height of one trace-list row (px)
 MAX_ROWS = 7      # trace rows visible before the list scrolls vertically
+SASH_H = 7        # draggable separator above the trace table (px)
+MIN_PLOT_H = 140  # plot keeps at least this much height while resizing
 # trace-list table columns, like the AP original: (header, min width px).
 # The last column (Comment) absorbs extra width when the table is stretched.
 COLS = [
@@ -154,6 +159,22 @@ def touchpad_dy(raw):
     return dy
 
 
+def zoom_factor(raw):
+    """Zoom factor from a signed wheel-like delta, for plot zooming.
+
+    One full notch (|raw| = 120) zooms 1.25x; trackpad pixel deltas
+    (~±40 per event) scale proportionally so gestures feel smooth
+    instead of stepping.  1-unit events (some Aqua builds) count as a
+    full notch.  Per-event exponent is capped at ±2 notches so a fast
+    flick cannot overshoot into absurd ranges."""
+    if raw == 0:
+        return 1.0
+    e = raw / 120.0
+    if abs(raw) <= 2:
+        e = math.copysign(1.0, raw)
+    return 1.25 ** max(min(e, 2.0), -2.0)
+
+
 class At1Tab(tk.Frame):
     """One open .at1 file: trace list + plot pane and all of its state."""
 
@@ -196,6 +217,10 @@ class At1Tab(tk.Frame):
         self._legend_w = -1
         self._selected = -1           # selected table row index (-1 = none)
         self._rows_widgets = []       # per-row widget lists, for rebuilds
+        self._list_px = None          # sash-set table body height (None = auto)
+        self._sash_y0 = None          # drag baseline (root y at press)
+        self._sash_h0 = 0             # canvas height at press
+        self._sash_plot0 = 0          # plot height at press
         self.legend = tk.Frame(self, bg=self.t["legend_bg"],
                                highlightthickness=1,
                                highlightbackground=self.t["grid_major"],
@@ -217,6 +242,30 @@ class At1Tab(tk.Frame):
             0, 0, window=self.legend_list, anchor=tk.NW)
         self.legend_canvas.bind("<Configure>", self._legend_configure)
         self._bind_wheel(self.legend_canvas)
+
+        # Draggable sash above the trace table: drag up/down to trade height
+        # between the table and the plot, double-click to restore the
+        # automatic capped height. Packed (side=BOTTOM) right after the
+        # legend so it lands between the note strip and the table.
+        self.sash = tk.Frame(self, bg=self.t["win"], height=SASH_H)
+        self.sash.pack(side=tk.BOTTOM, fill=tk.X)
+        self.sash.pack_propagate(False)     # keep the fixed 7 px frame
+        self._sash_grip = tk.Canvas(self.sash, bg=self.t["win"],
+                                    highlightthickness=0)
+        self._sash_grip.pack(fill=tk.BOTH, expand=True)
+        self._sash_grip.bind("<Configure>", lambda e: self._draw_sash_grip())
+        try:
+            self.sash.configure(cursor="sb_v_resize")
+        except tk.TclError:
+            self.sash.configure(cursor="double_arrow")
+        # Pointer events land on the grip canvas (it covers the whole
+        # frame) — Tk does not bubble child events to parent bindings —
+        # so bind the drag handlers on the canvas as well as the frame.
+        for w in (self.sash, self._sash_grip):
+            w.bind("<ButtonPress-1>", self._sash_press)
+            w.bind("<B1-Motion>", self._sash_move)
+            w.bind("<Double-Button-1>", self._sash_reset)
+        self._draw_sash_grip()
 
         # GeepChassis strip below the plot: graph title + operator note,
         # plus an EQ banner (EQMan) showing the active curve file
@@ -253,6 +302,11 @@ class At1Tab(tk.Frame):
         p.bind("<B1-Motion>", self.band_move)
         p.bind("<ButtonRelease-1>", self.band_end)
         p.bind("<Double-Button-1>", lambda e: self.reset_zoom())
+        # wheel / trackpad zoom around the cursor frequency
+        p.bind("<MouseWheel>", self._plot_wheel, add="+")
+        p.bind("<Button-4>", self._plot_wheel, add="+")
+        p.bind("<Button-5>", self._plot_wheel, add="+")
+        p.bind("<TouchpadScroll>", self._plot_touchpad, add="+")
         self.build_legend()
 
     # ----------------------------------------------------------- helpers
@@ -294,6 +348,8 @@ class At1Tab(tk.Frame):
         self.legend_scroll.configure(bg=self.t["legend_bg"],
                                      troughcolor=self.t["header_bg"])
         self.plot.configure(bg=self.t["plot_bg"])
+        self.sash.configure(bg=self.t["win"])
+        self._draw_sash_grip()
         self.update_notebar()
         self.build_legend()
         self.draw()
@@ -373,8 +429,8 @@ class At1Tab(tk.Frame):
         self.legend_canvas.yview(*args)
 
     def _legend_configure(self, ev):
-        """Rebuild rows when the width changes (labels re-truncate);
-        anything else just needs a scroll-layout refresh."""
+        """Rebuild rows when the width changes (columns re-sized to
+        content); anything else just needs a scroll-layout refresh."""
         if ev.width != self._legend_w:
             self._legend_w = ev.width
             self.build_legend()
@@ -382,9 +438,11 @@ class At1Tab(tk.Frame):
             self._legend_layout()
 
     def _grid_cols(self, frame):
-        """Apply the AP table column layout (COLS min widths, last column
-        stretches) to a header or body frame."""
-        for j, (_, w) in enumerate(COLS):
+        """Apply the AP table column layout (per-column min widths —
+        text columns widened to their widest content in build_legend —
+        last column stretches) to a header or body frame."""
+        widths = getattr(self, "_col_w", [w for _, w in COLS])
+        for j, w in enumerate(widths):
             frame.columnconfigure(j, minsize=w)
         frame.columnconfigure(len(COLS) - 1, weight=1)
 
@@ -426,6 +484,15 @@ class At1Tab(tk.Frame):
         for r in range(1, getattr(self, "_n_grid_rows", 0) + 1):
             self.legend_list.grid_rowconfigure(r, minsize=0)
         self._n_grid_rows = len(self.rows) + 2      # rows 0 .. hint row
+        # widen the Data/Comment columns to the widest text they must
+        # show, so long comments are never truncated or clipped
+        widths = [w for _, w in COLS]
+        for j, texts in ((6, [self._row_func(c, t) for c, t, _ in self.rows]),
+                         (8, [self.at1.comments[c] for c, _, _ in self.rows])):
+            if texts:
+                need = max(gui.small.measure(s) for s in texts) + 18
+                widths[j] = max(widths[j], need)
+        self._col_w = widths
         self._build_header()
         self._grid_cols(self.legend_list)
         ntr = len(self.at1.traces)
@@ -465,9 +532,9 @@ class At1Tab(tk.Frame):
                         2: f"ch{ti + 1}" if ntr > 1 else "",
                         4: "Solid",
                         5: "2",
-                        6: self._fit(self._row_func(cyc, ti), 160),
+                        6: self._row_func(cyc, ti),
                         7: "Left",
-                        8: self._fit(self.at1.comments[cyc], 160),
+                        8: self.at1.comments[cyc],
                     }[j]
                     cell = tk.Label(self.legend_list, bg=bg, fg=fg,
                                     font=gui.small,
@@ -503,7 +570,9 @@ class At1Tab(tk.Frame):
         self.legend_list.update_idletasks()
         lh = self.legend_list.winfo_height()
         cap = (MAX_ROWS + 1) * ROW_H + 4        # ~7 rows + hint row
-        h = min(lh + 4, cap)
+        # A sash-set height wins over the automatic cap; dragging the sash
+        # up grows the table, down shrinks it (plot keeps MIN_PLOT_H).
+        h = self._list_px if self._list_px is not None else min(lh + 4, cap)
         if self.legend_canvas.winfo_height() != h:
             self.legend_canvas.configure(height=h)
         cw = self.legend_canvas.winfo_width()
@@ -545,6 +614,52 @@ class At1Tab(tk.Frame):
         selected row again to clear the selection."""
         self._selected = -1 if self._selected == i else i
         self.build_legend()
+
+    # ------------------------------------------------------------- sash
+    def _sash_rooty(self, ev):
+        """Root-space y of a sash event. Synthetic events generated in
+        tests may lack y_root; fall back to window y (consistent within
+        one drag either way)."""
+        y = getattr(ev, "y_root", None)
+        return ev.y if y is None else y
+
+    def _draw_sash_grip(self):
+        """Thin separator line with three grip dots in the middle."""
+        c = self._sash_grip
+        c.configure(bg=self.t["win"])
+        c.delete("all")
+        w = c.winfo_width()
+        if w <= 1:
+            w = 900                            # not mapped yet
+        y = SASH_H // 2
+        col = self.t["row_off"]
+        c.create_line(0, y, w, y, fill=col)
+        cx = w // 2
+        for dx in (-12, 0, 12):
+            c.create_oval(cx + dx - 1, y - 1, cx + dx + 1, y + 1,
+                          fill=col, outline=col)
+
+    def _sash_press(self, ev):
+        """Remember the drag baseline: sash position, table and plot size."""
+        self._sash_y0 = self._sash_rooty(ev)
+        self._sash_h0 = self.legend_canvas.winfo_height()
+        self._sash_plot0 = self.plot.winfo_height()
+
+    def _sash_move(self, ev):
+        """Drag the sash: up grows the table, down shrinks it. The plot
+        keeps at least MIN_PLOT_H; the table at least ~one row."""
+        if self._sash_y0 is None:
+            return
+        delta = self._sash_y0 - self._sash_rooty(ev)
+        lo = ROW_H + 8
+        hi = self._sash_h0 + max(self._sash_plot0 - MIN_PLOT_H, 0)
+        self._list_px = max(lo, min(self._sash_h0 + delta, hi))
+        self._legend_layout()
+
+    def _sash_reset(self, ev):
+        """Double-click the sash: back to the automatic capped height."""
+        self._list_px = None
+        self._legend_layout()
     # ------------------------------------------------------- plot geometry
     def xticks(self, flo, fhi):
         """Frequency ticks: decades when wide, 1-2-5 style when zoomed in."""
@@ -778,6 +893,65 @@ class At1Tab(tk.Frame):
             self.clear_cross()
             self.draw()
 
+    # ------------------------------------------------ wheel / gesture zoom
+    def _plot_wheel(self, ev):
+        """Mouse wheel / X11 Button-4/5 over the plot: zoom in (up) or
+        out (down) around the cursor.  "break" keeps the app-wide
+        <TouchpadScroll> fallback from also seeing wheel events."""
+        raw = getattr(ev, "delta", 0)
+        num = getattr(ev, "num", 0)
+        if num == 4:
+            raw = 120
+        elif num == 5:
+            raw = -120
+        if raw:
+            self._zoom_at(getattr(ev, "x", 0), zoom_factor(raw))
+        return "break"
+
+    def _plot_touchpad(self, ev):
+        """Tk 9 trackpad gesture over the plot: zoom proportionally.
+        dy > 0 (away from the user) zooms in, mirroring wheel-up."""
+        dy = touchpad_dy(ev.delta)
+        if dy:
+            self._zoom_at(getattr(ev, "x", 0), zoom_factor(dy))
+        return "break"
+
+    def _zoom_at(self, anchor_x, factor):
+        """Scale the frequency axis by `factor` (>1 in, <1 out) keeping
+        the frequency under anchor_x fixed; clamped to the full sweep
+        range, and snapping back to the full view when zoomed all the
+        way out."""
+        geo = getattr(self, "_geo", None)
+        if geo is None:
+            return
+        px0, px1 = geo[0], geo[1]
+        if px1 <= px0:
+            return
+        flo, fhi = self._range()
+        lf = math.log10(flo)
+        lh = math.log10(fhi) - lf
+        sw = self.at1.sweep
+        lo0, hi0 = sorted((sw["stop_hz"], sw["start_hz"]))
+        if not (lo0 > 0 and hi0 > 0):
+            lo0, hi0 = flo, fhi        # no sweep bounds: clamp to view
+        L0 = math.log10(lo0)
+        S0 = math.log10(hi0) - L0
+        ax = min(max(anchor_x, px0), px1)
+        la = lf + (ax - px0) / (px1 - px0) * lh   # anchor in log space
+        nlh = lh / factor
+        if nlh >= S0 - 1e-9:               # eps: 1.25/0.8 round-trips
+            if self.zoom:
+                self.zoom = None
+                self.clear_cross()
+                self.draw()
+            return
+        nlh = max(nlh, math.log10(1.05))          # ~5% min span
+        nlf = la - (la - lf) / factor
+        nlf = min(max(nlf, L0), L0 + S0 - nlh)
+        self.zoom = (10 ** nlf, 10 ** (nlf + nlh))
+        self.clear_cross()
+        self.draw()
+
 
 class At1Gui:
     """Window chrome: menu, action bar, tab strip, status bar, tab manager."""
@@ -925,8 +1099,9 @@ class At1Gui:
             "Cycle names/comments from GraphInfo; notes and graph title\n"
             "from GeepChassis.\n\n"
             "Several files can be open, one per tab (✕ closes).\n"
-            "Legend click toggles a trace, drag zooms, double-click\n"
-            "resets. See README.md for the full decoded format.")
+            "Legend click toggles a trace.  Drag, or wheel / two-finger\n"
+            "gesture over the plot, zooms around the cursor;\n"
+            "double-click resets.  See README.md for the format.")
 
     # ---------------------------------------------------------- file ops
     def ask_open(self):

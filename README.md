@@ -48,11 +48,16 @@ at the bottom.
   the trace's plot colour plus its palette name. Click the ✕ toggle cell
   → show/hide that trace; click anywhere else on the row → select it
   (AP-style blue highlight; click again to clear). Show all / Hide all act
-  on the current tab. The table is capped at ~7 rows so it can never
-  squeeze the plot; longer lists scroll vertically (scrollbar, mouse
-  wheel, or Tk 9 trackpad gesture — gestures over the frozen header
-  scroll the list too).
-- drag on the plot → zoom to that frequency range; double-click → reset
+  on the current tab. The table defaults to a ~7-row cap so the plot
+  keeps most of the space; longer lists scroll vertically (scrollbar,
+  mouse wheel, or Tk 9 trackpad gesture — gestures over the frozen
+  header scroll the list too).
+- drag the sash above the table → resize the table vs. the plot (the
+  plot keeps a minimum height); double-click the sash to restore the
+  automatic cap
+- drag on the plot → zoom to that frequency range; mouse wheel or
+  two-finger trackpad gesture over the plot → zoom around the cursor
+  frequency; double-click → reset
 - hover → crosshair with per-row values at the nearest sweep point,
   worst (highest dB) first
 - **Note strip**: below the plot, the GeepChassis graph title (bold-ish,
