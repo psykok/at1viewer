@@ -3,10 +3,12 @@
 
 Multiple .at1 files can be open at once, one per tab:
 
-  - action bar (top)      Open…, Show all, Hide all, Reset zoom, Dark mode
+  - action bar (top)      Open…, Show all, Hide all, Reset zoom, Cur 1,
+                          Cur 2, Dark mode
   - tab strip             one tab per file, titled by file name, ✕ closes
   - plot, note strip and an AP-style trace table at the bottom
-    (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment);
+    (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment
+    | Cur 1 | Cur 2);
     click ✕ to show/hide a trace, click a row to select it
   - drag on the plot      zoom to a frequency range
   - wheel / trackpad over plot: zoom around the cursor frequency
@@ -17,6 +19,9 @@ Multiple .at1 files can be open at once, one per tab:
   - drag the sash above the table: resize table vs. plot; double-click
     the sash to restore the automatic height
   - hover on the plot     crosshair: sweep no., trace no., value
+  - Cur 1 / Cur 2         fixed frequency cursors (action-bar buttons):
+                          drag them on the plot; the table's Cur columns
+                          show every trace's value at each cursor
   - Cmd+O open / Cmd+W close tab / Cmd+E export CSV
 
 Run:  python3 at1gui.py [FILE.at1 ...]
@@ -69,6 +74,7 @@ THEMES = {
         "cell_line": "#d4d4d4", "select_bg": "#316ac5", "select_fg": "#ffffff",
         "cross": "#666666", "box_fill": "#ffffe5", "box_outline": "#999999",
         "box_text": "#000000", "box_sub": "#333333", "band": "#3cb44b",
+        "cur1": "#1565c0", "cur2": "#e65100",
     },
     "dark": {
         "win": "#2b2b2b", "plot_bg": "#000000", "legend_bg": "#1a1a1a",
@@ -83,6 +89,7 @@ THEMES = {
         "cell_line": "#333333", "select_bg": "#2f6fb4", "select_fg": "#ffffff",
         "cross": "#aaaaaa", "box_fill": "#262626", "box_outline": "#777777",
         "box_text": "#ffffff", "box_sub": "#cccccc", "band": "#42d442",
+        "cur1": "#64b5f6", "cur2": "#ffb74d",
     },
 }
 PALETTES = {"light": PALETTE, "dark": PALETTE_DARK}
@@ -98,8 +105,10 @@ MAX_ROWS = 7      # trace rows visible before the list scrolls vertically
 SASH_H = 7        # draggable separator above the trace table (px)
 MIN_PLOT_H = 140  # plot keeps at least this much height while resizing
 ZBAR_H = 14       # zoom-overview strip below the plot (px)
+CUR_GRAB = 6      # press within this many px of a cursor line grabs it
 # trace-list table columns, like the AP original: (header, min width px).
-# The last column (Comment) absorbs extra width when the table is stretched.
+# The Comment column absorbs extra width when the table is stretched;
+# the two cursor columns are fixed width.
 COLS = [
     ("", 30),          # toggle cell (AP shows a blue checkbox header)
     ("Sweep", 52),
@@ -110,6 +119,8 @@ COLS = [
     ("Data", 170),
     ("Axis", 44),
     ("Comment", 170),
+    ("Cur 1", 64),
+    ("Cur 2", 64),
 ]
 
 
@@ -200,6 +211,9 @@ class At1Tab(tk.Frame):
         self._band = None           # rubber-band rectangle id
         self._band_x0 = 0
         self._geo = None
+        self.cursors = [None, None]   # fixed cursor frequencies (Hz),
+        self._cur_drag = None         # None = no cursor drag in progress
+        self._cur_cells = [[], []]    # per-cursor table cells, by row index
         self.t = gui.t
         self.pal = gui.pal
 
@@ -227,7 +241,10 @@ class At1Tab(tk.Frame):
         self.legend_header.pack(side=tk.TOP, fill=tk.X)
         self.legend_body = tk.Frame(self.legend, bg=self.t["legend_bg"])
         self.legend_body.pack(side=tk.TOP, fill=tk.X)
-        self.legend_scroll = tk.Scrollbar(self.legend_body, orient=tk.VERTICAL)
+        # The scrollbar is a child of legend (not legend_body) and packs
+        # before the header, so header and body share the same reduced
+        # width and their columns stay aligned while it is visible.
+        self.legend_scroll = tk.Scrollbar(self.legend, orient=tk.VERTICAL)
         self.legend_canvas = tk.Canvas(
             self.legend_body, bg=self.t["legend_bg"], highlightthickness=0,
             yscrollcommand=self.legend_scroll.set)
@@ -455,7 +472,10 @@ class At1Tab(tk.Frame):
         widths = getattr(self, "_col_w", [w for _, w in COLS])
         for j, w in enumerate(widths):
             frame.columnconfigure(j, minsize=w)
-        frame.columnconfigure(len(COLS) - 1, weight=1)
+        # the Comment column absorbs the stretch (cursor cols stay fixed)
+        cj = next((j for j, (n, _) in enumerate(COLS) if n == "Comment"),
+                  len(COLS) - 1)
+        frame.columnconfigure(cj, weight=1)
 
     def _build_header(self):
         """Frozen column header, AP style: solid cells with the toggle
@@ -482,13 +502,15 @@ class At1Tab(tk.Frame):
     def build_legend(self):
         """Rebuild the AP-style trace table: frozen header + one row per
         data series (toggle | Sweep | Trace | Color | Line Style | Thick |
-        Data | Axis | Comment). The body is height-capped (MAX_ROWS rows)
-        and scrolls when longer, so the plot always keeps its space."""
+        Data | Axis | Comment | Cur 1 | Cur 2). The body is height-capped
+        (MAX_ROWS rows) and scrolls when longer, so the plot always keeps
+        its space."""
         t, gui = self.t, self.gui
         for widgets in self._rows_widgets:
             for w in widgets:
                 w.destroy()
         self._rows_widgets = []
+        self._cur_cells = [[], []]
         # grid_rowconfigure entries survive widget destruction: clear the
         # minsize of rows from a previous (possibly longer) build, or the
         # list keeps its old height and the scrollbar never hides.
@@ -546,10 +568,14 @@ class At1Tab(tk.Frame):
                         6: self._row_func(cyc, ti),
                         7: "Left",
                         8: self.at1.comments[cyc],
+                        9: self._cur_cell_text(i, 0),
+                        10: self._cur_cell_text(i, 1),
                     }[j]
                     cell = tk.Label(self.legend_list, bg=bg, fg=fg,
                                     font=gui.small,
-                                    anchor=tk.W if j in (6, 8) else tk.CENTER,
+                                    anchor=(tk.E if j in (9, 10)
+                                            else tk.W if j in (6, 8)
+                                            else tk.CENTER),
                                     bd=0, highlightthickness=1,
                                     highlightbackground=t["cell_line"],
                                     highlightcolor=t["cell_line"], text=txt,
@@ -561,6 +587,8 @@ class At1Tab(tk.Frame):
                 for w in widgets:
                     w.bind("<Button-1>", lambda e, k=i, h=handler: h(k))
                     self._bind_wheel(w)
+                if j in (9, 10):      # cursor value cells, kept for
+                    self._cur_cells[j - 9].append(cell)   # drag updates
                 cells.extend(widgets)
             self.legend_list.rowconfigure(i + 1, minsize=ROW_H)
             self._rows_widgets.append(cells)
@@ -602,7 +630,8 @@ class At1Tab(tk.Frame):
             self.legend_canvas.yview_moveto(0)
         else:
             if not self.legend_scroll.winfo_manager():
-                self.legend_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+                self.legend_scroll.pack(side=tk.RIGHT, fill=tk.Y,
+                                        before=self.legend_header)
             first, last = self.legend_canvas.yview()
             if last > 1.0 + 1e-9:
                 self.legend_canvas.yview_moveto(max(0.0, 1.0 - (last - first)))
@@ -616,7 +645,93 @@ class At1Tab(tk.Frame):
         """AP-style selection: click a row to highlight it, click the
         selected row again to clear the selection."""
         self._selected = -1 if self._selected == i else i
+        self.clear_cross()   # drop a stale readout until the mouse moves
         self.build_legend()
+
+    # ----------------------------------------------------- fixed cursors
+    def _cur_value(self, cyc, ti, fc):
+        """Value of trace (cyc, ti) at cursor frequency fc. Sweep points
+        may be stored in descending frequency order (THD sweeps run
+        100 kHz -> 10 Hz), so sort first and interpolate linearly in
+        log10(f) between neighbouring points; outside the data range the
+        first/last value is returned. None when no usable points."""
+        pts = sorted(((f, v) for f, v in self.at1.trace(ti).cycles[cyc]
+                      if f > 0 and math.isfinite(v)), key=lambda p: p[0])
+        if not pts:
+            return None
+        if fc <= pts[0][0]:
+            return pts[0][1]
+        if fc >= pts[-1][0]:
+            return pts[-1][1]
+        lf = math.log10(fc)
+        for (fa, va), (fb, vb) in zip(pts, pts[1:]):
+            if fa <= fc <= fb:
+                la, lb = math.log10(fa), math.log10(fb)
+                if lb == la:
+                    return va
+                return va + (lf - la) / (lb - la) * (vb - va)
+        return None
+
+    def _cur_cell_text(self, i, k):
+        """Table text of cursor cell k for row i: the trace value at the
+        cursor frequency, or an em-dash when the cursor is off / the
+        trace has no usable points."""
+        fc = self.cursors[k]
+        if fc is None:
+            return "—"
+        cyc, ti, _ = self.rows[i]
+        v = self._cur_value(cyc, ti, fc)
+        return "—" if v is None else f"{v:.1f}"
+
+    def _update_cur_cells(self):
+        """Refresh just the cursor value cells (used while dragging a
+        cursor; a full build_legend would be wasteful per motion event)."""
+        for k in (0, 1):
+            for i, cell in enumerate(self._cur_cells[k]):
+                cell.configure(text=self._cur_cell_text(i, k))
+
+    def toggle_cursor(self, k):
+        """Action-bar Cur k button: show/hide the fixed cursor. Placing
+        it puts it at the geometric centre of the current (possibly
+        zoomed) frequency range."""
+        if self.cursors[k] is not None:
+            self.cursors[k] = None
+        else:
+            flo, fhi = self._range()
+            self.cursors[k] = math.sqrt(flo * fhi)
+        self.build_legend()
+        self.draw()
+        self.gui._update_cur_btns()
+
+    def _cursor_at(self, x):
+        """Index of the drawn cursor whose line is within CUR_GRAB px of
+        plot x, else None. Decides whether a press starts a cursor drag
+        or a rubber-band zoom."""
+        geo = getattr(self, "_geo", None)
+        if not geo:
+            return None
+        flo, fhi = self._range()
+        for k in (0, 1):
+            fc = self.cursors[k]
+            if fc is None or not (flo <= fc <= fhi):
+                continue
+            if abs(x - self._x(fc)) <= CUR_GRAB:
+                return k
+        return None
+
+    def _drag_cursor(self, k, x):
+        """Move cursor k to plot x (clamped to the visible range) and
+        refresh the table cells and the plot."""
+        geo = getattr(self, "_geo", None)
+        if not geo:
+            return
+        px0, px1 = geo[0], geo[1]
+        flo, fhi = geo[4], geo[5]
+        lf, lh = math.log10(flo), math.log10(fhi) - math.log10(flo)
+        ax = min(max(x, px0), px1)
+        self.cursors[k] = 10 ** (lf + (ax - px0) / (px1 - px0) * lh)
+        self._update_cur_cells()
+        self.draw()
 
     # ------------------------------------------------------------- sash
     def _sash_rooty(self, ev):
@@ -883,6 +998,20 @@ class At1Tab(tk.Frame):
                 c.create_line(*flat, fill=self.pal[i % len(self.pal)],
                               width=2, joinstyle=tk.ROUND)
 
+        # fixed cursors: vertical line + label at the top. Cursors
+        # outside the visible range are kept in state but not drawn.
+        for k in (0, 1):
+            fc = self.cursors[k]
+            if fc is None or not (flo <= fc <= fhi):
+                continue
+            cx = x(fc)
+            col = t["cur1"] if k == 0 else t["cur2"]
+            c.create_line(cx, py0, cx, py1, fill=col, width=1)
+            anchor = tk.NW if cx < (px0 + px1) / 2 else tk.NE
+            lx = cx + 4 if anchor == tk.NW else cx - 4
+            c.create_text(lx, py0 + 3, anchor=anchor, font=self.gui.small,
+                          fill=col, text=f"C{k + 1}  {fmt_axis(fc)}")
+
         self._x, self._y, self._px = x, y, (px0, px1, py0, py1)
 
     # ---------------------------------------------------------- crosshair
@@ -916,7 +1045,11 @@ class At1Tab(tk.Frame):
         self._cross.append(c.create_line(gx, py0, gx, py1,
                                          fill=t["cross"], dash=(2, 3)))
         rows = []
+        sel = self._selected
         for i, (cyc, ti, label) in enumerate(self.rows):
+            # a table selection restricts the readout to that trace
+            if sel >= 0 and i != sel:
+                continue
             if not self.visible[i]:
                 continue
             pts = at1.trace(ti).cycles[cyc]
@@ -929,7 +1062,8 @@ class At1Tab(tk.Frame):
                 gx - 3, gy - 3, gx + 3, gy + 3,
                 fill=self.pal[i % len(self.pal)], outline=""))
         rows.sort(key=lambda r: -r[0])          # worst (highest dB) first
-        # minimal readout: one line per visible trace — sweep number,
+        # minimal readout: one line per visible trace (or only the
+        # selected table row) — sweep number,
         # trace number (as in the table's Sweep/Trace columns) and
         # value; the values form one right-aligned vertical column,
         # each in its trace's palette colour.
@@ -940,6 +1074,10 @@ class At1Tab(tk.Frame):
             entries.append((f"cy{cyc + 1}", f"ch{ti + 1}",
                             f"{v:7.1f} dB",
                             self.pal[i % len(self.pal)]))
+        if not entries:
+            # selected trace is hidden: nothing to read out
+            self.clear_cross()
+            return
         pad, gap = 8, 16
         ws = max(small.measure(e[0]) for e in entries)
         wv = max(small.measure(e[2]) for e in entries)
@@ -967,10 +1105,16 @@ class At1Tab(tk.Frame):
 
     # ------------------------------------------------------- rubber-band zoom
     def band_start(self, ev):
+        # a press near a drawn cursor line drags that cursor instead of
+        # starting a rubber-band zoom
+        self._cur_drag = self._cursor_at(ev.x)
         self._band_x0 = ev.x
         self._band = None
 
     def band_move(self, ev):
+        if self._cur_drag is not None:
+            self._drag_cursor(self._cur_drag, ev.x)
+            return
         geo = getattr(self, "_geo", None)
         if self._band is not None:
             self.plot.delete(self._band)
@@ -981,6 +1125,12 @@ class At1Tab(tk.Frame):
                 outline=self.t["band"], dash=(4, 3), width=2)
 
     def band_end(self, ev):
+        if self._cur_drag is not None:
+            # this press moved (or just grabbed) a cursor: never treat
+            # it as a band zoom, even for a tiny drag
+            self._cur_drag = None
+            self._band_x0 = None
+            return
         if self._band is not None:
             self.plot.delete(self._band)
             self._band = None
@@ -1098,6 +1248,10 @@ class At1Gui:
                                            lambda: self.set_all(False))
         self.reset_btn = self._chrome_label(self.abar, "Reset zoom",
                                             self.reset_zoom)
+        self.cur1_btn = self._chrome_label(self.abar, "Cur 1",
+                                           lambda: self._cur_toggle(0))
+        self.cur2_btn = self._chrome_label(self.abar, "Cur 2",
+                                           lambda: self._cur_toggle(1))
         self.theme_btn = self._chrome_label(
             self.abar, "Dark mode", self._toggle_dark,
             side=tk.RIGHT, padx=(2, 10))
@@ -1250,6 +1404,7 @@ class At1Gui:
             self.select_tab(self.tabs[min(idx, len(self.tabs) - 1)])
         else:
             self.current = None
+            self._update_cur_btns()
             self.empty.pack(fill=tk.BOTH, expand=True)
             self.root.title("at1 viewer")
             self.status.config(text="no file open")
@@ -1265,6 +1420,7 @@ class At1Gui:
         tab.pack(fill=tk.BOTH, expand=True)
         self.current = tab
         self._restyle_tabs()
+        self._update_cur_btns()
         self.status.config(text=tab.info_text())
         tab.after_idle(tab.draw)
 
@@ -1314,11 +1470,13 @@ class At1Gui:
         self.empty.configure(bg=t["win"], fg=t["empty"])
         self.status.configure(bg=t["win"], fg=t["axis"])
         for b in (self.open_btn, self.show_btn, self.hide_btn,
-                  self.reset_btn, self.theme_btn):
+                  self.reset_btn, self.cur1_btn, self.cur2_btn,
+                  self.theme_btn):
             b._base_bg = t["win"]
             b.configure(bg=t["win"], fg=t["axis"])
         self.theme_btn.configure(
             text="✓ Dark mode" if self.dark_var.get() else "Dark mode")
+        self._update_cur_btns()
         self._restyle_tabs()
         for tab in self.tabs:
             tab.apply_theme()
@@ -1331,6 +1489,21 @@ class At1Gui:
     def reset_zoom(self):
         if self.current is not None:
             self.current.reset_zoom()
+
+    def _cur_toggle(self, k):
+        if self.current is not None:
+            self.current.toggle_cursor(k)
+
+    def _update_cur_btns(self):
+        """Highlight the Cur buttons while the active tab has that
+        cursor on (selection blue), like the other toggles."""
+        t = self.t
+        for k, btn in enumerate((self.cur1_btn, self.cur2_btn)):
+            on = (self.current is not None
+                  and self.current.cursors[k] is not None)
+            bg = t["select_bg"] if on else t["win"]
+            btn._base_bg = bg
+            btn.configure(bg=bg, fg=t["select_fg"] if on else t["axis"])
 
     def export_csv(self):
         if self.current is not None:
