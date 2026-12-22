@@ -16,8 +16,8 @@ Hardware/project context lives elsewhere (separate session, separate file in ~/a
 
 ## Git state
 
-- HEAD `e39ba09` pushed ("GUI: simplified hover readout + zoom-overview strip").
-- History: `44870d7` initial → `c4bbd52` screenshot → `a8c7a16` wheel-zoom/sash/comments → `e39ba09` hover+zoom-strip.
+- HEAD `3aa480b` pushed ("GUI: fixed frequency cursors (Cur 1/Cur 2) with table value columns").
+- History: `44870d7` initial → `c4bbd52` screenshot → `a8c7a16` wheel-zoom/sash/comments → `e39ba09` hover+zoom-strip → `0dfeffe` AGENTS.md docs → `3aa480b` cursors.
 - Commit identity (repo-local): `psykok <psykok@users.noreply.github.com>`.
 - `.gitignore` excludes `*.at1`, `*.csv`, `__pycache__/`.
 - Workflow rule: **commit + push only after the user confirms a feature works** (test in the running GUI first).
@@ -36,19 +36,25 @@ Hardware/project context lives elsewhere (separate session, separate file in ~/a
 
 Multi-tab per file (✕ close), Hide/Show all, action bar + top menu, dark/light theme
 (AP-style plot: black bg, 5 dB majors + minors), AP-style trace table (Sweep | Trace | Color |
-Line Style | Thick | Data | Axis | Comment; ✕ toggle, row select, zebra rows, scroll, full-text
-Comment cells, dynamic column widths), note strip + EQ banner, hover crosshair (per visible trace:
-`sweep nb | trace nb | value`, values right-aligned in trace colour — nothing else), plot zoom
+Line Style | Thick | Data | Axis | Comment | **Cur 1 | Cur 2**; ✕ toggle, row select, zebra rows,
+scroll, full-text Comment cells, dynamic column widths), note strip + EQ banner, hover crosshair
+(**selected row only**: `sweep nb | trace nb | value`, values right-aligned in trace colour —
+snaps to nearest measured point), **fixed cursors** (Cur 1/Cur 2 buttons place at geometric
+centre of visible range; drag within 6 px of the line; out-of-range kept but hidden; the two
+table columns show every trace's value at each cursor via log10(f) interpolation between sweep
+points, live while dragging — `tab.cursors = [None, None]` per tab, `_cur_value` ~652), plot zoom
 (drag band, wheel, trackpad gesture around cursor; double-click reset), **zoom-overview strip**
 (`zbar`, ZBAR_H=14 px, under plot only while zoomed; drag pans, click outside jumps, clamped to
 full range), resizable graph/table sash (SASH_H=7, double-click = auto), window title without
-file name, opens empty with no file argument.
+file name, opens empty with no file argument. Legend scrollbar is packed into `legend` above the
+header (not inside the body canvas) so header/body widths stay aligned when it appears.
 
 ## Test suites (headless, in /private/var/folders/z3/0tz0gb491rb829mwfkbp05_h0000gn/T/opencode/)
 
-`at1_geometry_check.py` (94), `at1_zoom_check.py` (30), `at1_hover_check.py` (11),
+`at1_geometry_check.py` (94), `at1_zoom_check.py` (30), `at1_hover_check.py` (21),
 `at1_zbar_check.py` (38), `at1_sash_check.py` (32), `at1_smoke.py`, `at1_notebar_check.py`,
-`at1_render_all.py` (all 17 files), `at1_startup_check.py`. **All green as of HEAD.**
+`at1_render_all.py` (all 17 files), `at1_startup_check.py`, `at1_cursor_check.py` (42).
+**All 10 green as of HEAD.**
 Run: `cd <dir> && /opt/homebrew/bin/python3.14 -u <suite>.py`.
 Note: this temp dir may be wiped by the OS — if suites are missing, recreate from the check
 patterns below (fake `tk.Event()` objects, direct handler calls, real mapped GUI).
@@ -57,8 +63,12 @@ patterns below (fake `tk.Event()` objects, direct handler calls, real mapped GUI
 
 - Python: MUST use `/opt/homebrew/bin/python3.14 -u` (olefile 0.47, Tk 9.1.0).
   `/usr/bin/python3` (3.9.6 Apple Tk 8.5) renders blank — `at1gui.py` has a re-exec guard.
-- Headless GUI tests: do NOT `withdraw()`; pattern:
-  `sys.argv=['at1gui', FILE]; root=tk.Tk(); gui=At1Gui(root); tab=gui.tabs[0]; gui.select_tab(tab); tab.draw(); root.update()`.
+- Headless GUI tests: do NOT `withdraw()`; `gui.tabs` is populated by `_initial_open` via
+  `root.after_idle` — call `root.update()` after `At1Gui(root)` BEFORE touching `gui.tabs[0]`.
+  Pattern: `sys.argv=['at1gui', FILE]; root=tk.Tk(); gui=At1Gui(root); root.update();
+  tab=gui.tabs[0]; gui.select_tab(tab); tab.draw(); root.update()`.
+- Background-shell pitfall: passing `timeout` to a background GUI launch kills it when elapsed —
+  launch GUIs with no timeout.
 - Tk 9 facts: macOS trackpad = `<TouchpadScroll>`; `event.delta` low 16 bits = dy sign-extended;
   `tk.Event()` takes NO kwargs (set attributes after); `event_generate` accepts `rooty=` but
   coordinate kwargs suppress dispatch; `<Double-Button-1>` cannot be event_generated (verify via `bind()`);
