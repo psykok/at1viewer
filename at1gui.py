@@ -11,9 +11,12 @@ Multiple .at1 files can be open at once, one per tab:
   - drag on the plot      zoom to a frequency range
   - wheel / trackpad over plot: zoom around the cursor frequency
   - double-click plot     reset zoom
+  - zoom strip under plot (while zoomed): shows the zoom window inside
+    the full sweep range; drag it left/right to pan, click outside the
+    window to jump there
   - drag the sash above the table: resize table vs. plot; double-click
     the sash to restore the automatic height
-  - hover on the plot     crosshair with per-trace values
+  - hover on the plot     crosshair: sweep no., trace no., value
   - Cmd+O open / Cmd+W close tab / Cmd+E export CSV
 
 Run:  python3 at1gui.py [FILE.at1 ...]
@@ -94,6 +97,7 @@ ROW_H = 24        # target height of one trace-list row (px)
 MAX_ROWS = 7      # trace rows visible before the list scrolls vertically
 SASH_H = 7        # draggable separator above the trace table (px)
 MIN_PLOT_H = 140  # plot keeps at least this much height while resizing
+ZBAR_H = 14       # zoom-overview strip below the plot (px)
 # trace-list table columns, like the AP original: (header, min width px).
 # The last column (Comment) absorbs extra width when the table is stretched.
 COLS = [
@@ -137,13 +141,6 @@ def fmt_axis(f):
     if f >= 1000:
         return f"{f / 1000:g}k"
     return f"{f:g}"
-
-
-def fmt_freq(f):
-    """Readable frequency for the crosshair readout."""
-    if f >= 1000:
-        return f"{f / 1000:g} kHz"
-    return f"{f:g} Hz"
 
 
 def touchpad_dy(raw):
@@ -290,6 +287,19 @@ class At1Tab(tk.Frame):
             self.notebar.pack(side=tk.BOTTOM, fill=tk.X)
         self.update_notebar()
 
+        # Zoom-overview strip directly below the plot: while zoomed it
+        # shows where the zoom window sits inside the full sweep range;
+        # drag it left/right to pan the window (click outside the window
+        # jumps the window there). Packed (side=BOTTOM) after the note
+        # strip; only mapped while a zoom is active.
+        self.zbar = tk.Canvas(self, bg=self.t["win"], height=ZBAR_H,
+                              highlightthickness=0)
+        self._zbar_off = None       # log-units from window left to grab
+        self.zbar.bind("<Configure>", lambda e: self._update_zbar())
+        self.zbar.bind("<ButtonPress-1>", self._zbar_press)
+        self.zbar.bind("<B1-Motion>", self._zbar_move)
+        self.zbar.bind("<ButtonRelease-1>", self._zbar_release)
+
         self.plot = tk.Canvas(self, bg=self.t["plot_bg"],
                               highlightthickness=0)
         self.plot.pack(fill=tk.BOTH, expand=True)
@@ -348,6 +358,7 @@ class At1Tab(tk.Frame):
         self.legend_scroll.configure(bg=self.t["legend_bg"],
                                      troughcolor=self.t["header_bg"])
         self.plot.configure(bg=self.t["plot_bg"])
+        self.zbar.configure(bg=self.t["win"])
         self.sash.configure(bg=self.t["win"])
         self._draw_sash_grip()
         self.update_notebar()
@@ -596,14 +607,6 @@ class At1Tab(tk.Frame):
             if last > 1.0 + 1e-9:
                 self.legend_canvas.yview_moveto(max(0.0, 1.0 - (last - first)))
 
-    def _fit(self, text, width):
-        font = self.gui.font
-        if font.measure(text) <= width:
-            return text
-        while text and font.measure(text + "…") > width:
-            text = text[:-1]
-        return text + "…"
-
     def row_toggle(self, i):
         self.visible[i] = not self.visible[i]
         self.build_legend()
@@ -673,7 +676,9 @@ class At1Tab(tk.Frame):
                     ticks.append((f, m == 1))
         return ticks
 
-    def _range(self):
+    def _full_range(self):
+        """Full sweep frequency range (lo, hi); falls back to the decoded
+        frequency axis when the sweep bounds are missing."""
         sw = self.at1.sweep
         lo, hi = sorted((sw["stop_hz"], sw["start_hz"]))
         if not (lo > 0 and hi > 0):
@@ -681,10 +686,101 @@ class At1Tab(tk.Frame):
             fs = [f for f, _ in self.at1.trace(0).cycles[0] if f > 0]
             if fs:
                 lo, hi = min(fs), max(fs)
-        return self.zoom or (lo, hi)
+        return lo, hi
+
+    def _range(self):
+        return self.zoom or self._full_range()
+
+    # ------------------------------------------------- zoom-overview strip
+    def _zbar_geom(self):
+        """Pixel mapping of the zoom strip: (px0, px1, L0, S0) where L0 is
+        the log10 of the low full-range frequency and S0 the full log
+        span.  Returns None when the strip has no usable size."""
+        w = self.zbar.winfo_width()
+        if w < 40:
+            return None
+        lo, hi = self._full_range()
+        if not (lo > 0 and hi > 0 and hi > lo):
+            return None
+        pad = 6
+        return pad, w - pad, math.log10(lo), math.log10(hi) - math.log10(lo)
+
+    def _update_zbar(self):
+        """Map the strip while a zoom is active, hide it otherwise, and
+        draw the full-range axis line plus the zoom window rectangle."""
+        z = self.zbar
+        if self.zoom:
+            if not z.winfo_manager():
+                z.pack(side=tk.BOTTOM, fill=tk.X)
+            t = self.t
+            z.configure(bg=t["win"], cursor="sb_h_double_arrow")
+            z.delete("all")
+            g = self._zbar_geom()
+            if g is None:
+                return
+            px0, px1, L0, S0 = g
+            y0, y1 = 3, ZBAR_H - 3
+            z.create_line(px0, (y0 + y1) / 2, px1, (y0 + y1) / 2,
+                          fill=t["grid_major"])
+            flo, fhi = self.zoom
+            lf = math.log10(max(flo, 10 ** L0))
+            xa = px0 + (lf - L0) / S0 * (px1 - px0)
+            xb = px0 + (math.log10(fhi) - L0) / S0 * (px1 - px0)
+            xa = min(max(xa, px0), px1)
+            xb = min(max(xb, px0), px1)
+            if xb < xa:
+                xa, xb = xb, xa
+            z.create_rectangle(xa, y0, xb, y1,
+                               fill=t["select_bg"],
+                               outline=t["select_bg"])
+        elif z.winfo_manager():
+            z.pack_forget()
+
+    def _zbar_press(self, ev):
+        """Grab inside the window to drag it; click outside to jump the
+        window there (centred on the click) and keep dragging."""
+        g = self._zbar_geom()
+        if g is None or not self.zoom:
+            return
+        px0, px1, L0, S0 = g
+        lf, lh = math.log10(self.zoom[0]), \
+            math.log10(self.zoom[1]) - math.log10(self.zoom[0])
+        lc = L0 + (min(max(ev.x, px0), px1) - px0) / (px1 - px0) * S0
+        wa = (lf - L0) / S0 * (px1 - px0)      # window left edge, px
+        if wa <= ev.x <= wa + lh / S0 * (px1 - px0):
+            self._zbar_off = lc - lf           # grab point inside window
+        else:                                  # click outside: jump there
+            nlh = min(lh, S0)
+            nlf = min(max(lc - nlh / 2, L0), L0 + S0 - nlh)
+            self.zoom = (10 ** nlf, 10 ** (nlf + nlh))
+            self.clear_cross()
+            self.draw()
+            # grab point relative to the (possibly edge-clamped) window
+            self._zbar_off = min(max(lc - nlf, 0.0), nlh)
+
+    def _zbar_move(self, ev):
+        """Pan the zoom window: keep its span, follow the cursor."""
+        if self._zbar_off is None or not self.zoom:
+            return
+        g = self._zbar_geom()
+        if g is None:
+            return
+        px0, px1, L0, S0 = g
+        lf, lh = math.log10(self.zoom[0]), \
+            math.log10(self.zoom[1]) - math.log10(self.zoom[0])
+        lc = L0 + (min(max(ev.x, px0), px1) - px0) / (px1 - px0) * S0
+        nlf = min(max(lc - self._zbar_off, L0), L0 + S0 - lh)
+        if abs(nlf - lf) > 1e-12:
+            self.zoom = (10 ** nlf, 10 ** (nlf + lh))
+            self.clear_cross()
+            self.draw()
+
+    def _zbar_release(self, ev):
+        self._zbar_off = None
 
     # ------------------------------------------------------------- drawing
     def draw(self):
+        self._update_zbar()
         c = self.plot
         c.delete("all")
         self._cross = []
@@ -833,12 +929,23 @@ class At1Tab(tk.Frame):
                 gx - 3, gy - 3, gx + 3, gy + 3,
                 fill=self.pal[i % len(self.pal)], outline=""))
         rows.sort(key=lambda r: -r[0])          # worst (highest dB) first
-        lines = [fmt_freq(grid[bi])] + [
-            f"{v:7.1f} dB   {self._fit(label, 180)}"
-            for v, _, label, _ in rows]
+        # minimal readout: one line per visible trace — sweep number,
+        # trace number (as in the table's Sweep/Trace columns) and
+        # value; the values form one right-aligned vertical column,
+        # each in its trace's palette colour.
         small = self.gui.small
-        bw = max(small.measure(s) for s in lines) + 18
-        bh = len(lines) * 15 + 10
+        entries = []
+        for v, i, label, _ in rows:
+            cyc, ti, _ = self.rows[i]
+            entries.append((f"cy{cyc + 1}", f"ch{ti + 1}",
+                            f"{v:7.1f} dB",
+                            self.pal[i % len(self.pal)]))
+        pad, gap = 8, 16
+        ws = max(small.measure(e[0]) for e in entries)
+        wv = max(small.measure(e[2]) for e in entries)
+        wt = max(small.measure(e[1]) for e in entries)
+        bw = pad * 2 + ws + gap + wt + gap + wv
+        bh = len(entries) * 15 + 10
         bx = gx + 12
         if bx + bw > px1:
             bx = gx - 12 - bw
@@ -846,11 +953,17 @@ class At1Tab(tk.Frame):
         self._cross.append(c.create_rectangle(
             bx, by, bx + bw, by + bh, fill=t["box_fill"],
             outline=t["box_outline"]))
-        for k, s in enumerate(lines):
+        for k, (no, tn, vs, col) in enumerate(entries):
+            yk = by + 12 + k * 15
             self._cross.append(c.create_text(
-                bx + 8, by + 12 + k * 15, anchor=tk.W, font=small,
-                fill=t["box_text"] if k == 0 else t["box_sub"],
-                text=s))
+                bx + pad, yk, anchor=tk.W, font=small,
+                fill=t["box_text"], text=no))
+            self._cross.append(c.create_text(
+                bx + pad + ws + gap, yk, anchor=tk.W, font=small,
+                fill=t["box_text"], text=tn))
+            self._cross.append(c.create_text(
+                bx + bw - pad, yk, anchor=tk.E, font=small,
+                fill=col, text=vs))
 
     # ------------------------------------------------------- rubber-band zoom
     def band_start(self, ev):

@@ -58,8 +58,13 @@ at the bottom.
 - drag on the plot → zoom to that frequency range; mouse wheel or
   two-finger trackpad gesture over the plot → zoom around the cursor
   frequency; double-click → reset
-- hover → crosshair with per-row values at the nearest sweep point,
-  worst (highest dB) first
+- zoom strip: while zoomed, a thin strip below the plot shows where the
+  zoom window sits inside the full sweep range — drag it left/right to
+  pan the window, click outside it to jump the window there
+- hover → crosshair readout at the nearest sweep point: one line per
+  visible trace with sweep number, trace number and value — values in
+  a right-aligned column, each coloured like its trace; worst
+  (highest dB) first
 - **Note strip**: below the plot, the GeepChassis graph title (bold-ish,
   axis colour) and the operator's measurement note (wraps to the window
   width) are shown per tab — both follow the dark/light theme. Next to the
