@@ -4,7 +4,7 @@
 Multiple .at1 files can be open at once, one per tab:
 
   - action bar (top)      Open…, Show all, Hide all, Reset zoom, Cur 1,
-                          Cur 2, Export PNG…, Dark mode
+                          Cur 2, Export PNG…, Export PDF…, Dark mode
   - tab strip             one tab per file, titled by file name, ✕ closes
   - plot, note strip and an AP-style trace table at the bottom
     (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment
@@ -24,10 +24,13 @@ Multiple .at1 files can be open at once, one per tab:
                           show every trace's value at each cursor
   - Export PNG            saves the plot as a 2400-px-wide PNG; with a
                           row selected, exports that trace alone
-  - Cmd+O open / Cmd+W close tab / Cmd+E export CSV / Cmd+Shift+E export PNG
+  - Export PDF            two-page PDF: the plot (same rules as PNG)
+                          and the full trace table
+  - Cmd+O open / Cmd+W close tab / Cmd+E export CSV / Cmd+Shift+E export
+    PNG / Cmd+Shift+P export PDF
 
 Run:  python3 at1gui.py [FILE.at1 ...]
-Requires: olefile (see at1view.py); Pillow for PNG export
+Requires: olefile (see at1view.py); Pillow for PNG/PDF export
 """
 import math
 import os
@@ -573,6 +576,163 @@ class At1Tab(tk.Frame):
         if not p:
             return
         img.save(p)
+        self.gui.status.config(text=f"wrote {p}")
+
+    # ------------------------------------------------------- PDF export
+    def render_table(self, width=2400, ss=3):
+        """Render the trace table (all rows) to a PIL image.
+
+        Mirrors build_legend(): title strip (file title + EQ), header row
+        (toggle cell in select blue), zebra rows, colour swatches,
+        selection highlight and the live cursor values. Returns None
+        when the file has no rows."""
+        from PIL import Image, ImageDraw
+        if not self.rows:
+            return None
+        t = self.t
+
+        def col(h):
+            h = h.lstrip("#")
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+        total_min = sum(w for _, w in COLS)
+        cw = [max(int(round(w * width / total_min)), 30) for _, w in COLS]
+        row_h = max(44, int(round(width * 0.027)))   # final-px row height
+        title_h = int(round(width * 0.042))
+        W = width * ss
+        H = (title_h + row_h * (len(self.rows) + 1) + 6) * ss
+        img = Image.new("RGB", (W, H), t["legend_bg"])
+        d = ImageDraw.Draw(img)
+        s = ss
+        font = self._export_font(int(row_h * 0.52) * s)
+        pad = int(row_h * 0.28) * s
+        ntr = len(self.at1.traces)
+
+        def fit(txt, maxw, f):
+            """Shrink-then-truncate so cell text never overflows."""
+            if d.textlength(txt, font=f) <= maxw:
+                return txt, f
+            size = f.size
+            while size > f.size * 0.62 and d.textlength(txt, font=f) > maxw:
+                size -= max(1, f.size // 20)
+                f = self._export_font(size)
+            if d.textlength(txt, font=f) <= maxw:
+                return txt, f
+            while txt and d.textlength(txt + "…", font=f) > maxw:
+                txt = txt[:-1]
+            return (txt + "…") if txt else "", f
+
+        # title strip: file title left, EQ name right (like the note bar)
+        d.rectangle((0, 0, W, title_h * s), fill=col(t["win"]))
+        tf = self._export_font(int(title_h * 0.44) * s)
+        d.text((pad, title_h * s // 2), self.at1.title or self.name,
+               font=tf, fill=col(t["axis"]), anchor="lm")
+        if self.at1.eq_path:
+            eq_name = self.at1.eq_path.replace("\\", "/").rsplit("/", 1)[-1]
+            eq, eq_c = "EQ: " + eq_name, t["band"]
+        else:
+            eq, eq_c = "EQ: flat", t["hint"]
+        eq, _ = fit(eq, W // 3, tf)
+        d.text((W - pad, title_h * s // 2), eq, font=tf, fill=col(eq_c),
+               anchor="rm")
+
+        # header row
+        xs = [0]
+        for w in cw:
+            xs.append(xs[-1] + w * s)
+        y0 = title_h * s
+        y1 = y0 + row_h * s
+        for j, (name, _) in enumerate(COLS):
+            bg, fg = ((t["select_bg"], t["select_fg"]) if j == 0
+                      else (t["header_bg"], t["header_fg"]))
+            d.rectangle((xs[j], y0, xs[j + 1], y1), fill=col(bg))
+            d.rectangle((xs[j], y0, xs[j + 1], y1),
+                        outline=col(t["cell_line"]), width=s)
+            if name:
+                d.text(((xs[j] + xs[j + 1]) // 2, (y0 + y1) // 2), name,
+                       font=font, fill=col(fg), anchor="mm")
+
+        # body rows
+        for i, (cyc, ti, _label) in enumerate(self.rows):
+            on = self.visible[i]
+            sel = (i == self._selected)
+            base = t["row_alt"] if i % 2 else t["legend_bg"]
+            if sel:
+                bg, fg = t["select_bg"], t["select_fg"]
+            elif on:
+                bg, fg = base, t["legend_text"]
+            else:
+                bg, fg = base, t["row_off_text"]
+            color = self.pal[i % len(self.pal)] if on else t["row_off"]
+            y0 = y1
+            y1 = y0 + row_h * s
+            d.rectangle((0, y0, W, y1), fill=col(bg))
+            txt = {
+                0: "✕" if on else "",
+                1: f"cy{cyc + 1}",
+                2: f"ch{ti + 1}" if ntr > 1 else "",
+                4: "Solid",
+                5: "2",
+                6: self._row_func(cyc, ti),
+                7: "Left",
+                8: self.at1.comments[cyc],
+                9: self._cur_cell_text(i, 0),
+                10: self._cur_cell_text(i, 1),
+            }
+            for j in range(len(COLS)):
+                x0, x1 = xs[j], xs[j + 1]
+                d.rectangle((x0, y0, x1, y1),
+                            outline=col(t["cell_line"]), width=s)
+                if j == 3:                    # Color: swatch + name
+                    cy = (y0 + y1) // 2
+                    sx0 = x0 + int(row_h * 0.4) * s
+                    d.line((sx0, cy, sx0 + int(row_h * 0.9) * s, cy),
+                           fill=col(color), width=max(2, s * 2))
+                    nm, nm_f = fit(COLOR_NAMES[i % len(COLOR_NAMES)],
+                                   x1 - sx0 - int(row_h * 1.2) * s, font)
+                    d.text((sx0 + int(row_h * 1.2) * s, cy), nm, font=nm_f,
+                           fill=col(fg), anchor="lm")
+                    continue
+                txt2, f2 = fit(txt[j], x1 - x0 - 2 * pad, font)
+                anchor = ("rm" if j in (9, 10)
+                          else "lm" if j in (6, 8) else "mm")
+                x = x1 - pad if anchor == "rm" else \
+                    x0 + pad if anchor == "lm" else (x0 + x1) // 2
+                d.text((x, (y0 + y1) // 2), txt2, font=f2, fill=col(fg),
+                       anchor=anchor)
+        d.line((0, H - s, W, H - s), fill=col(t["cell_line"]), width=s)
+        if ss > 1:
+            img = img.resize((width, H // ss), Image.LANCZOS)
+        return img
+
+    def export_pdf(self):
+        """Save the plot and the trace table as a two-page PDF (action
+        bar / File menu / Cmd+Shift+P). Page 1 follows the PNG export
+        rules (selected row → that trace alone); page 2 is the table."""
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            messagebox.showerror(
+                "Export PDF",
+                "PDF export needs Pillow:\n\n"
+                "  python3 -m pip install --user Pillow")
+            return
+        graph = self.render_png()
+        table = self.render_table()
+        pages = [p for p in (graph, table) if p is not None]
+        if not pages:
+            self.gui.status.config(text="nothing to export — no visible rows")
+            return
+        sel = 0 <= self._selected < len(self.rows) \
+            and self.visible[self._selected]
+        p = filedialog.asksaveasfilename(
+            defaultextension=".pdf", title="Export PDF",
+            initialfile=os.path.splitext(self.name)[0]
+            + ("_sel" if sel else "") + ".pdf")
+        if not p:
+            return
+        pages[0].save(p, "PDF", save_all=True, append_images=pages[1:],
+                      resolution=200)
         self.gui.status.config(text=f"wrote {p}")
 
     # ------------------------------------------------------- trace list
@@ -1420,6 +1580,8 @@ class At1Gui:
                                            lambda: self._cur_toggle(1))
         self.export_btn = self._chrome_label(self.abar, "Export PNG…",
                                              self.export_png)
+        self.pdf_btn = self._chrome_label(self.abar, "Export PDF…",
+                                          self.export_pdf)
         self.theme_btn = self._chrome_label(
             self.abar, "Dark mode", self._toggle_dark,
             side=tk.RIGHT, padx=(2, 10))
@@ -1505,6 +1667,8 @@ class At1Gui:
                        command=self.export_csv)
         fm.add_command(label="Export PNG…", accelerator="Cmd+Shift+E",
                        command=self.export_png)
+        fm.add_command(label="Export PDF…", accelerator="Cmd+Shift+P",
+                       command=self.export_pdf)
         fm.add_separator()
         fm.add_command(label="Quit", accelerator="Cmd+Q",
                        command=self.root.destroy)
@@ -1527,6 +1691,7 @@ class At1Gui:
         self.root.bind("<Command-w>", lambda e: self.close_current())
         self.root.bind("<Command-e>", lambda e: self.export_csv())
         self.root.bind("<Command-Shift-E>", lambda e: self.export_png())
+        self.root.bind("<Command-Shift-P>", lambda e: self.export_pdf())
 
     def about(self):
         messagebox.showinfo(
@@ -1642,7 +1807,7 @@ class At1Gui:
         self.status.configure(bg=t["win"], fg=t["axis"])
         for b in (self.open_btn, self.show_btn, self.hide_btn,
                   self.reset_btn, self.cur1_btn, self.cur2_btn,
-                  self.export_btn, self.theme_btn):
+                  self.export_btn, self.pdf_btn, self.theme_btn):
             b._base_bg = t["win"]
             b.configure(bg=t["win"], fg=t["axis"])
         self.theme_btn.configure(
@@ -1683,6 +1848,10 @@ class At1Gui:
     def export_png(self):
         if self.current is not None:
             self.current.export_png()
+
+    def export_pdf(self):
+        if self.current is not None:
+            self.current.export_pdf()
 
 
 def main():
