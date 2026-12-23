@@ -3,8 +3,10 @@
 
 Multiple .at1 files can be open at once, one per tab:
 
-  - action bar (top)      Open…, Show all, Hide all, Reset zoom, Cur 1,
-                          Cur 2, Export PNG…, Export PDF…, Dark mode
+  - action bar (top)      icon buttons: Open…, Show all, Hide all,
+                          Reset zoom, Export PNG…, Export PDF…, Dark
+                          mode (hover shows the label); Cur 1 / Cur 2
+                          stay text buttons
   - tab strip             one tab per file, titled by file name, ✕ closes
   - plot, note strip and an AP-style trace table at the bottom
     (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment
@@ -1549,11 +1551,14 @@ class At1Gui:
         self.root = root
         self.tabs = []              # list of At1Tab, in open order
         self.current = None         # selected At1Tab or None
+        self._icon_btns = []        # canvas icon buttons (action bar)
         self.dark_var = tk.BooleanVar(value=False)
         self.t = THEMES["light"]
         self.pal = PALETTE
         self.font = tk.font.Font(family="Helvetica", size=11)
         self.small = tk.font.Font(family="Helvetica", size=9)
+        self.icon_font = tk.font.Font(family="Helvetica", size=8,
+                                      weight=tk.font.BOLD)
 
         root.title("at1 viewer")
         root.geometry("1180x680")
@@ -1566,24 +1571,27 @@ class At1Gui:
         # ------------------------------------------------------ action bar
         self.abar = tk.Frame(root, bg=self.t["win"])
         self.abar.pack(fill=tk.X, side=tk.TOP)
-        self.open_btn = self._chrome_label(self.abar, "Open…",
-                                           self.ask_open, padx=(8, 2))
-        self.show_btn = self._chrome_label(self.abar, "Show all",
-                                           lambda: self.set_all(True))
-        self.hide_btn = self._chrome_label(self.abar, "Hide all",
-                                           lambda: self.set_all(False))
-        self.reset_btn = self._chrome_label(self.abar, "Reset zoom",
-                                            self.reset_zoom)
+        self.open_btn = self._icon_label(self.abar, "folder", self.ask_open,
+                                         hint="Open…  (Cmd+O)",
+                                         padx=(8, 2))
+        self.show_btn = self._icon_label(self.abar, "eye",
+                                         lambda: self.set_all(True),
+                                         hint="Show all traces")
+        self.hide_btn = self._icon_label(self.abar, "eye_off",
+                                         lambda: self.set_all(False),
+                                         hint="Hide all traces")
+        self.reset_btn = self._icon_label(self.abar, "zoom", self.reset_zoom,
+                                          hint="Reset zoom")
         self.cur1_btn = self._chrome_label(self.abar, "Cur 1",
                                            lambda: self._cur_toggle(0))
         self.cur2_btn = self._chrome_label(self.abar, "Cur 2",
                                            lambda: self._cur_toggle(1))
-        self.export_btn = self._chrome_label(self.abar, "Export PNG…",
-                                             self.export_png)
-        self.pdf_btn = self._chrome_label(self.abar, "Export PDF…",
-                                          self.export_pdf)
-        self.theme_btn = self._chrome_label(
-            self.abar, "Dark mode", self._toggle_dark,
+        self.export_btn = self._icon_label(self.abar, "png", self.export_png,
+                                           hint="Export PNG…  (Cmd+Shift+E)")
+        self.pdf_btn = self._icon_label(self.abar, "pdf", self.export_pdf,
+                                        hint="Export PDF…  (Cmd+Shift+P)")
+        self.theme_btn = self._icon_label(
+            self.abar, "moon", self._toggle_dark, hint="Dark mode",
             side=tk.RIGHT, padx=(2, 10))
 
         # ------------------------------------------------------- tab strip
@@ -1629,6 +1637,99 @@ class At1Gui:
         lbl.bind("<Leave>",
                  lambda e, l=lbl: l.configure(bg=l._base_bg))
         return lbl
+
+    # ------------------------------------------- icon toolbar buttons
+    ICON_W, ICON_H = 36, 30
+
+    def _icon_label(self, parent, kind, command, hint=None,
+                    side=tk.LEFT, padx=(2, 2)):
+        """Canvas-drawn icon button.
+
+        Vector drawing (no font/emoji dependency, Mac + Linux safe);
+        the whole canvas is the hit target.  Hover repaints the icon on
+        the hover bg and shows `hint` in the status bar."""
+        bg = self.t["win"]
+        cv = tk.Canvas(parent, width=self.ICON_W, height=self.ICON_H,
+                       bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        cv.pack(side=side, padx=padx, pady=3)
+        cv._kind = kind
+        cv._base_bg = bg
+        cv._command = command
+        cv._hint = hint
+        self._icon_btns.append(cv)
+        self._draw_icon(cv)
+        cv.bind("<Button-1>", lambda e, c=cv: c._command())
+
+        def _enter(e, c=cv):
+            c.configure(bg=self.t["hover"])
+            self._draw_icon(c)
+            if c._hint:
+                c._prev_status = self.status.cget("text")
+                self.status.config(text=c._hint)
+
+        def _leave(e, c=cv):
+            c.configure(bg=c._base_bg)
+            self._draw_icon(c)
+            if c._hint:
+                self.status.config(text=getattr(c, "_prev_status", ""))
+
+        cv.bind("<Enter>", _enter)
+        cv.bind("<Leave>", _leave)
+        return cv
+
+    def _draw_icon(self, cv):
+        """Draw the vector icon for `cv`.  Icons live on a 16x16 design
+        grid scaled 1.5x (24 px square) and centred in the canvas; the
+        png/pdf pages use the full canvas; redrawn on every theme/hover
+        change so the moon cut-out always matches the button bg."""
+        t = self.t
+        kind = cv._kind
+        fg = t["select_fg"] if cv._base_bg == t["select_bg"] else t["axis"]
+        bg = cv.cget("bg")
+        cv.delete("all")
+        s = 1.5
+        ox = (self.ICON_W - 16 * s) / 2
+        oy = (self.ICON_H - 16 * s) / 2
+
+        def X(x):
+            return ox + x * s
+
+        def Y(y):
+            return oy + y * s
+
+        if kind == "folder":
+            cv.create_polygon(X(1), Y(3), X(6), Y(3), X(7.5), Y(5), X(15), Y(5),
+                              X(15), Y(13), X(1), Y(13),
+                              fill=fg, outline=fg)
+        elif kind == "eye":
+            cv.create_oval(X(1), Y(4), X(15), Y(12), outline=fg, width=2)
+            cv.create_oval(X(5.5), Y(5.5), X(10.5), Y(10.5),
+                           fill=fg, outline=fg)
+        elif kind == "eye_off":
+            cv.create_oval(X(1), Y(4), X(15), Y(12), outline=fg, width=2)
+            cv.create_oval(X(5.5), Y(5.5), X(10.5), Y(10.5),
+                           fill=fg, outline=fg)
+            cv.create_line(X(2), Y(14), X(14), Y(2), fill=bg, width=4)
+            cv.create_line(X(2), Y(14), X(14), Y(2), fill=fg, width=2)
+        elif kind == "zoom":
+            # magnifying glass with a small page (folded corner) inside
+            cv.create_oval(X(1), Y(1), X(11), Y(11), outline=fg, width=2)
+            cv.create_line(X(10), Y(10), X(15), Y(15), fill=fg, width=2)
+            cv.create_polygon(X(4), Y(3.5), X(6.5), Y(3.5), X(8), Y(5),
+                              X(8), Y(8.5), X(4), Y(8.5),
+                              outline=fg, width=1)
+            cv.create_line(X(6.5), Y(3.5), X(6.5), Y(5), X(8), Y(5),
+                           fill=fg, width=1)
+        elif kind in ("png", "pdf"):
+            # file page (folded corner) filling the button, readable label
+            cv.create_polygon(2, 2, 23, 2, 33, 12, 33, 28, 2, 28,
+                              outline=fg, width=2, fill="")
+            cv.create_line(23, 2, 23, 12, 33, 12, fill=fg, width=2)
+            cv.create_text(17.5, 19, text=kind.upper(), fill=fg,
+                           font=self.icon_font)
+        elif kind == "moon":
+            cv.create_oval(X(1), Y(1), X(14), Y(14), fill=fg, outline=fg)
+            cv.create_oval(X(7), Y(-1), X(17), Y(9), fill=bg, outline=bg)
 
     def _toggle_dark(self):
         self.dark_var.set(not self.dark_var.get())
@@ -1805,13 +1906,16 @@ class At1Gui:
         self.content.configure(bg=t["win"])
         self.empty.configure(bg=t["win"], fg=t["empty"])
         self.status.configure(bg=t["win"], fg=t["axis"])
-        for b in (self.open_btn, self.show_btn, self.hide_btn,
-                  self.reset_btn, self.cur1_btn, self.cur2_btn,
-                  self.export_btn, self.pdf_btn, self.theme_btn):
+        for b in (self.cur1_btn, self.cur2_btn):
             b._base_bg = t["win"]
             b.configure(bg=t["win"], fg=t["axis"])
-        self.theme_btn.configure(
-            text="✓ Dark mode" if self.dark_var.get() else "Dark mode")
+        for cv in self._icon_btns:
+            # moon stays highlighted while dark mode is on
+            cv._base_bg = (t["select_bg"]
+                           if cv._kind == "moon" and self.dark_var.get()
+                           else t["win"])
+            cv.configure(bg=cv._base_bg)
+            self._draw_icon(cv)
         self._update_cur_btns()
         self._restyle_tabs()
         for tab in self.tabs:
