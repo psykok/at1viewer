@@ -1,6 +1,6 @@
 # Project memory — at1viewer tool
 
-Last updated: 2026-12-22. This file covers ONLY the at1viewer tool (decoder + GUI).
+Last updated: 2026-12-23. This file covers ONLY the at1viewer tool (decoder + GUI).
 Hardware/project context lives elsewhere (separate session, separate file in ~/ai).
 
 ## What this is
@@ -12,12 +12,12 @@ Hardware/project context lives elsewhere (separate session, separate file in ~/a
   - `at1gui.py` — Tkinter GUI (classes `At1Gui`, `At1Tab`; NOT At1App/AT1File).
   - `METADATA.md` — full `.at1` format catalog. `README.md` — user docs.
 - **Originals on /Volumes/data/Sav/Apwin/ must NEVER be modified** — work on local copies in the repo.
-  17 `.at1` files live in the repo (gitignored).
+  17+ `.at1` files live in the repo (gitignored; `Last.at1` appeared 2026-12-23, user's own).
 
 ## Git state
 
-- HEAD `3aa480b` pushed ("GUI: fixed frequency cursors (Cur 1/Cur 2) with table value columns").
-- History: `44870d7` initial → `c4bbd52` screenshot → `a8c7a16` wheel-zoom/sash/comments → `e39ba09` hover+zoom-strip → `0dfeffe` AGENTS.md docs → `3aa480b` cursors.
+- HEAD `6a1283b` pushed ("GUI: bolder selected-row line + PNG export").
+- History: `44870d7` initial → `c4bbd52` screenshot → `a8c7a16` wheel-zoom/sash/comments → `e39ba09` hover+zoom-strip → `0dfeffe` AGENTS.md docs → `3aa480b` cursors → `3503012` AGENTS.md docs → `6a1283b` bold line + PNG export.
 - Commit identity (repo-local): `psykok <psykok@users.noreply.github.com>`.
 - `.gitignore` excludes `*.at1`, `*.csv`, `__pycache__/`.
 - Workflow rule: **commit + push only after the user confirms a feature works** (test in the running GUI first).
@@ -48,21 +48,34 @@ points, live while dragging — `tab.cursors = [None, None]` per tab, `_cur_valu
 full range), resizable graph/table sash (SASH_H=7, double-click = auto), window title without
 file name, opens empty with no file argument. Legend scrollbar is packed into `legend` above the
 header (not inside the body canvas) so header/body widths stay aligned when it appears.
+**Selected row's trace drawn bold** (4 px vs 2 px; `row_select()` re-strokes via `draw()`).
+**PNG export** ("Export PNG…" action bar + File menu + Cmd+Shift+E; `At1Tab.render_png(width=2400,
+ss=3)` / `export_png()`): mirrors `draw()` at export px, 3× supersampled + LANCZOS downscale for
+anti-aliasing; selected+visible row → that trace alone (bold, y-range from it, `*_sel.png`);
+Pillow imported lazily with install-hint error dialog; renders before asking for filename so
+"nothing to export" never opens a dead-end save dialog.
 
 ## Test suites (headless, in /private/var/folders/z3/0tz0gb491rb829mwfkbp05_h0000gn/T/opencode/)
 
 `at1_geometry_check.py` (94), `at1_zoom_check.py` (30), `at1_hover_check.py` (21),
 `at1_zbar_check.py` (38), `at1_sash_check.py` (32), `at1_smoke.py`, `at1_notebar_check.py`,
-`at1_render_all.py` (all 17 files), `at1_startup_check.py`, `at1_cursor_check.py` (42).
-**All 10 green as of HEAD.**
+`at1_render_all.py` (all files), `at1_startup_check.py`, `at1_cursor_check.py` (42),
+`at1_export_check.py` (33).
+**All 11 green as of HEAD.**
 Run: `cd <dir> && /opt/homebrew/bin/python3.14 -u <suite>.py`.
 Note: this temp dir may be wiped by the OS — if suites are missing, recreate from the check
 patterns below (fake `tk.Event()` objects, direct handler calls, real mapped GUI).
 
 ## Environment quirks (critical)
 
-- Python: MUST use `/opt/homebrew/bin/python3.14 -u` (olefile 0.47, Tk 9.1.0).
+- Python: MUST use `/opt/homebrew/bin/python3.14 -u` (olefile 0.47, Tk 9.1.0, Pillow 13.0.0 in
+  user site — installed with `pip install --user --break-system-packages Pillow`; Homebrew py
+  blocks plain pip installs, PEP 668).
   `/usr/bin/python3` (3.9.6 Apple Tk 8.5) renders blank — `at1gui.py` has a re-exec guard.
+- PNG-export tests: LANCZOS downscale blends edge pixels, so exact-colour assertions must render
+  with `ss=1`; AA is verified by colour-count growth at default `ss=3`. Paired traces (Ampl vs
+  Level A) differ by <0.2 dB — on a raster the later-drawn line can fully cover its twin (the Tk
+  canvas still lists both fills); check per-row via selected single-trace renders.
 - Headless GUI tests: do NOT `withdraw()`; `gui.tabs` is populated by `_initial_open` via
   `root.after_idle` — call `root.update()` after `At1Gui(root)` BEFORE touching `gui.tabs[0]`.
   Pattern: `sys.argv=['at1gui', FILE]; root=tk.Tk(); gui=At1Gui(root); root.update();
