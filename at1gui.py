@@ -4,7 +4,7 @@
 Multiple .at1 files can be open at once, one per tab:
 
   - action bar (top)      Open…, Show all, Hide all, Reset zoom, Cur 1,
-                          Cur 2, Dark mode
+                          Cur 2, Export PNG…, Dark mode
   - tab strip             one tab per file, titled by file name, ✕ closes
   - plot, note strip and an AP-style trace table at the bottom
     (Sweep | Trace | Color | Line Style | Thick | Data | Axis | Comment
@@ -22,10 +22,12 @@ Multiple .at1 files can be open at once, one per tab:
   - Cur 1 / Cur 2         fixed frequency cursors (action-bar buttons):
                           drag them on the plot; the table's Cur columns
                           show every trace's value at each cursor
-  - Cmd+O open / Cmd+W close tab / Cmd+E export CSV
+  - Export PNG            saves the plot as a 2400-px-wide PNG; with a
+                          row selected, exports that trace alone
+  - Cmd+O open / Cmd+W close tab / Cmd+E export CSV / Cmd+Shift+E export PNG
 
 Run:  python3 at1gui.py [FILE.at1 ...]
-Requires: olefile (see at1view.py)
+Requires: olefile (see at1view.py); Pillow for PNG export
 """
 import math
 import os
@@ -413,6 +415,166 @@ class At1Tab(tk.Frame):
             cmd_csv(self.at1, p)
             self.gui.status.config(text=f"wrote {p}")
 
+    # ------------------------------------------------------- PNG export
+    @staticmethod
+    def _export_font(size):
+        """TrueType font for the PNG export; system Helvetica/DejaVu when
+        available, else Pillow's bundled font."""
+        from PIL import ImageFont
+        for p in ("/System/Library/Fonts/Helvetica.ttc",
+                  "/System/Library/Fonts/HelveticaNeue.ttc",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                  "/usr/share/fonts/truetype/liberation/"
+                  "LiberationSans-Regular.ttf"):
+            if os.path.isfile(p):
+                try:
+                    return ImageFont.truetype(p, size)
+                except Exception:
+                    pass
+        return ImageFont.load_default(size)
+
+    def render_png(self, width=2400, ss=3):
+        """Render the current plot view to a PIL image (PNG-ready).
+
+        Mirrors draw(): same grid, ticks, labels, palette and cursors, at
+        `width` export pixels. Drawn at `ss`× supersampling and
+        downscaled (LANCZOS) so lines and labels come out smooth. When a
+        row is selected only that trace is exported (y-range from it
+        alone, drawn bold); otherwise every visible trace is drawn.
+        Returns None when there is nothing to draw."""
+        from PIL import Image, ImageDraw
+        cw = max(self.plot.winfo_width(), 80)
+        ch = max(self.plot.winfo_height(), 80)
+        Ht = max(int(round(width * ch / cw)), 300)   # final export height
+        W = width * ss                               # supersampled canvas
+        H = Ht * ss
+        t = self.t
+        img = Image.new("RGB", (W, H), t["plot_bg"])
+        d = ImageDraw.Draw(img)
+        s = W / cw                            # screen px -> export px
+
+        def col(h):
+            h = h.lstrip("#")
+            return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+        px0, px1 = ML * s, W - MR * s
+        py0, py1 = MT * s, H - MB * s
+        flo, fhi = self._range()
+        lf = math.log10(flo)
+        lh = math.log10(fhi) - lf
+        # rows to export: a visible selection wins, else all visible rows
+        sel = self._selected if 0 <= self._selected < len(self.rows) \
+            and self.visible[self._selected] else -1
+        idxs = [sel] if sel >= 0 else \
+            [i for i in range(len(self.rows)) if self.visible[i]]
+        lo = hi = None
+        for i in idxs:
+            cyc, ti, _ = self.rows[i]
+            for _, v in self.at1.trace(ti).cycles[cyc]:
+                lo = v if lo is None or v < lo else lo
+                hi = v if hi is None or v > hi else hi
+        if lo is None:
+            return None
+        pad = max((hi - lo) * 0.08, 0.5)
+        ymin, ymax = lo - pad, hi + pad
+
+        def X(f):
+            return px0 + (math.log10(f) - lf) / lh * (px1 - px0)
+
+        def Y(v):
+            return py1 - (v - ymin) / (ymax - ymin) * (py1 - py0)
+
+        fs = max(12, int(round(H * 0.026)))   # tick-label font size
+        font = self._export_font(fs)
+        lw = max(2, int(round(2 * s)))        # normal trace width
+        lw_b = max(lw + 2, int(round(4 * s)))  # bold (selected) width
+
+        # minor x grid (wide views) + minor y grid, like draw()
+        wide = lh >= 1.5
+        if wide:
+            for dd in range(math.floor(lf), math.ceil(math.log10(fhi)) + 1):
+                for m in range(2, 10):
+                    f = m * 10 ** dd
+                    if flo <= f <= fhi:
+                        gx = X(f)
+                        d.line((gx, py0, gx, py1), fill=col(t["grid_minor"]))
+        yticks, ystep = db_ticks(ymin, ymax)
+        half = ystep / 2
+        v = math.ceil(ymin / half) * half
+        major = set(yticks)
+        while v <= ymax + 1e-9:
+            if not any(abs(v - mv) < half * 0.01 for mv in major):
+                d.line((px0, Y(v), px1, Y(v)), fill=col(t["grid_minor"]))
+            v += half
+        # major grid + axis labels
+        for f, major_x in self.xticks(flo, fhi):
+            gx = X(f)
+            d.line((gx, py0, gx, py1),
+                   fill=col(t["grid_major"] if major_x else t["grid_minor"]))
+            if major_x:
+                d.text((gx, py1 + 4 * s), fmt_axis(f), font=font,
+                       fill=col(t["axis"]), anchor="mt")
+        for tv in yticks:
+            gy = Y(tv)
+            d.line((px0, gy, px1, gy), fill=col(t["grid_major"]))
+            lbl = f"{tv:g}" if ystep >= 1 else f"{tv:.1f}"
+            d.text((px0 - 6 * s, gy), lbl, font=font, fill=col(t["axis"]),
+                   anchor="rm")
+        d.rectangle((px0, py0, px1, py1), outline=col(t["frame"]),
+                    width=max(1, int(round(s))))
+        # traces
+        for i in idxs:
+            cyc, ti, _ = self.rows[i]
+            pts = [(X(f), Y(v))
+                   for f, v in self.at1.trace(ti).cycles[cyc]
+                   if f > 0 and math.isfinite(v)]
+            if len(pts) >= 2:
+                d.line(pts, fill=col(self.pal[i % len(self.pal)]),
+                       width=lw_b if i == sel else lw, joint="curve")
+        # fixed cursors (kept only when inside the visible range)
+        for k in (0, 1):
+            fc = self.cursors[k]
+            if fc is None or not (flo <= fc <= fhi):
+                continue
+            cx = X(fc)
+            cc = col(t["cur1"] if k == 0 else t["cur2"])
+            d.line((cx, py0, cx, py1), fill=cc, width=max(1, int(round(s))))
+            if cx < (px0 + px1) / 2:
+                d.text((cx + 4 * s, py0 + 3 * s), f"C{k + 1}  {fmt_axis(fc)}",
+                       font=font, fill=cc, anchor="la")
+            else:
+                d.text((cx - 4 * s, py0 + 3 * s), f"C{k + 1}  {fmt_axis(fc)}",
+                       font=font, fill=cc, anchor="ra")
+        if ss > 1:
+            img = img.resize((width, Ht), Image.LANCZOS)
+        return img
+
+    def export_png(self):
+        """Save the current plot as a PNG (action bar / File menu /
+        Cmd+Shift+E). A selected row exports that trace alone."""
+        try:
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            messagebox.showerror(
+                "Export PNG",
+                "PNG export needs Pillow:\n\n"
+                "  python3 -m pip install --user Pillow")
+            return
+        img = self.render_png()
+        if img is None:
+            self.gui.status.config(text="nothing to export — no visible rows")
+            return
+        sel = 0 <= self._selected < len(self.rows) \
+            and self.visible[self._selected]
+        p = filedialog.asksaveasfilename(
+            defaultextension=".png", title="Export PNG",
+            initialfile=os.path.splitext(self.name)[0]
+            + ("_sel" if sel else "") + ".png")
+        if not p:
+            return
+        img.save(p)
+        self.gui.status.config(text=f"wrote {p}")
+
     # ------------------------------------------------------- trace list
     def _bind_wheel(self, w):
         """Vertical wheel bindings that work on macOS/Windows (<MouseWheel>),
@@ -643,10 +805,12 @@ class At1Tab(tk.Frame):
 
     def row_select(self, i):
         """AP-style selection: click a row to highlight it, click the
-        selected row again to clear the selection."""
+        selected row again to clear the selection. The selected row's
+        trace is drawn with a bolder line on the plot."""
         self._selected = -1 if self._selected == i else i
         self.clear_cross()   # drop a stale readout until the mouse moves
         self.build_legend()
+        self.draw()          # re-stroke the traces at the new thickness
 
     # ----------------------------------------------------- fixed cursors
     def _cur_value(self, cyc, ti, fc):
@@ -995,8 +1159,10 @@ class At1Tab(tk.Frame):
                 if seg:
                     flat += list(seg[0]) + list(seg[1])
             if len(flat) >= 4:
+                # the selected row's trace is drawn boldest
                 c.create_line(*flat, fill=self.pal[i % len(self.pal)],
-                              width=2, joinstyle=tk.ROUND)
+                              width=4 if i == self._selected else 2,
+                              joinstyle=tk.ROUND)
 
         # fixed cursors: vertical line + label at the top. Cursors
         # outside the visible range are kept in state but not drawn.
@@ -1252,6 +1418,8 @@ class At1Gui:
                                            lambda: self._cur_toggle(0))
         self.cur2_btn = self._chrome_label(self.abar, "Cur 2",
                                            lambda: self._cur_toggle(1))
+        self.export_btn = self._chrome_label(self.abar, "Export PNG…",
+                                             self.export_png)
         self.theme_btn = self._chrome_label(
             self.abar, "Dark mode", self._toggle_dark,
             side=tk.RIGHT, padx=(2, 10))
@@ -1335,6 +1503,8 @@ class At1Gui:
                        command=self.close_current)
         fm.add_command(label="Export CSV…", accelerator="Cmd+E",
                        command=self.export_csv)
+        fm.add_command(label="Export PNG…", accelerator="Cmd+Shift+E",
+                       command=self.export_png)
         fm.add_separator()
         fm.add_command(label="Quit", accelerator="Cmd+Q",
                        command=self.root.destroy)
@@ -1356,6 +1526,7 @@ class At1Gui:
         self.root.bind("<Command-o>", lambda e: self.ask_open())
         self.root.bind("<Command-w>", lambda e: self.close_current())
         self.root.bind("<Command-e>", lambda e: self.export_csv())
+        self.root.bind("<Command-Shift-E>", lambda e: self.export_png())
 
     def about(self):
         messagebox.showinfo(
@@ -1471,7 +1642,7 @@ class At1Gui:
         self.status.configure(bg=t["win"], fg=t["axis"])
         for b in (self.open_btn, self.show_btn, self.hide_btn,
                   self.reset_btn, self.cur1_btn, self.cur2_btn,
-                  self.theme_btn):
+                  self.export_btn, self.theme_btn):
             b._base_bg = t["win"]
             b.configure(bg=t["win"], fg=t["axis"])
         self.theme_btn.configure(
@@ -1508,6 +1679,10 @@ class At1Gui:
     def export_csv(self):
         if self.current is not None:
             self.current.export_csv()
+
+    def export_png(self):
+        if self.current is not None:
+            self.current.export_png()
 
 
 def main():
